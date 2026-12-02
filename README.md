@@ -27,6 +27,26 @@ Automated monitoring schedules, notifications, and complex reporting are outside
 - **Database:** PostgreSQL, Alembic
 - **Development tools:** Docker Compose, Git, GitHub, Pytest
 
+## Development Requirements
+
+- Python 3.10 or later.
+- Docker Desktop with Docker Compose to run the PostgreSQL development database.
+
+## Getting Started
+
+Run these commands from the repository root in PowerShell. After copying `.env.example`, replace
+the `POSTGRES_PASSWORD` placeholder in `.env` with a local password.
+
+```powershell
+Copy-Item .env.example .env
+python -m venv backend/.venv
+.\backend\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+docker compose up -d db
+Push-Location backend
+.\.venv\Scripts\python.exe -m alembic upgrade head
+Pop-Location
+```
+
 ## Architecture Overview
 
 The application will use a separate frontend and backend, with the backend organized as a modular monolith.
@@ -39,7 +59,7 @@ The structure is intended to remain straightforward and avoid unnecessary abstra
 
 ## Repository Structure
 
-The initial directory structure is in place. Application source code has not been created yet.
+The initial directory structure is in place. The repository also contains the database foundation summarized in Project Status.
 
 ```text
 frontend/
@@ -71,4 +91,15 @@ docs/
 
 ## Project Status
 
-The initial documentation and directory structure are in place. Application development has not started, and the features above are planned rather than implemented.
+### Implemented database foundation
+
+- The initial repository structure and documentation are in place.
+- The Python backend environment and dependencies are configured.
+- PostgreSQL is configured and running through Docker Compose.
+- SQLAlchemy models for users, services, service checks, and incidents have been implemented.
+- The SQLAlchemy database connection has been verified.
+- The initial Alembic migration has been generated and applied. The local database contains the four application tables.
+
+### Planned application features
+
+Authentication, API endpoints, service management, availability checks, incident management, and the frontend are not yet implemented. The dashboard and other features listed above also remain planned.
