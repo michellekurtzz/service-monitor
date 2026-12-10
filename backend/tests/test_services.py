@@ -1,14 +1,18 @@
 """Tests for the service CRUD API using an isolated in-memory database."""
 
 import os
+import socket
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from unittest.mock import patch
 
+import httpx2
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -24,6 +28,7 @@ with patch.dict(
     from app.database.base import Base
     from app.database.session import get_db
     from app.models import Service, ServiceCheck, User
+    from app.services import monitoring_service
 
 
 @pytest.fixture
@@ -85,6 +90,45 @@ def create_payload(**overrides: object) -> dict[str, object]:
         "url": "https://example.com",
         **overrides,
     }
+
+
+def mock_manual_monitoring(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: sessionmaker[Session],
+    status_code: int = 200,
+) -> list[str]:
+    """Use isolated persistence, synthetic public DNS, and mocked HTTP for API checks."""
+
+    requested_urls: list[str] = []
+
+    def resolve_public_address(
+        hostname: str,
+        port: int | str | None,
+        *,
+        type: int,
+    ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
+        return [
+            (
+                socket.AF_INET,
+                type,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", 443 if port is None else port),
+            )
+        ]
+
+    def response_handler(request: httpx2.Request) -> httpx2.Response:
+        requested_urls.append(str(request.url))
+        return httpx2.Response(status_code, request=request)
+
+    def mocked_client(**kwargs: Any) -> httpx2.Client:
+        kwargs["transport"] = httpx2.MockTransport(response_handler)
+        return httpx2.Client(**kwargs)
+
+    monkeypatch.setattr(monitoring_service, "SessionLocal", session_factory)
+    monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_public_address)
+    monkeypatch.setattr(monitoring_service, "Client", mocked_client)
+    return requested_urls
 
 
 def add_service_record(
@@ -447,6 +491,123 @@ def test_service_check_history_excludes_checks_for_other_services_and_owners(
 
     assert response.status_code == 200
     assert [check["id"] for check in response.json()] == [owned_check_id]
+
+
+@pytest.mark.parametrize(
+    ("destination_status", "expected_available"),
+    [(200, True), (500, False)],
+)
+def test_manual_check_endpoint_persists_result_and_adds_it_to_history(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    destination_status: int,
+    expected_available: bool,
+) -> None:
+    requested_urls = mock_manual_monitoring(
+        monkeypatch,
+        session_factory,
+        status_code=destination_status,
+    )
+    created = client.post("/services", json=create_payload()).json()
+
+    response = client.post(f"/services/{created['id']}/checks")
+
+    assert response.status_code == 201
+    check = response.json()
+    assert set(check) == {
+        "id",
+        "service_id",
+        "is_available",
+        "status_code",
+        "response_time_ms",
+        "error_message",
+        "checked_at",
+    }
+    assert check["service_id"] == created["id"]
+    assert check["is_available"] is expected_available
+    assert check["status_code"] == destination_status
+    assert check["error_message"] == (
+        None if expected_available else f"HTTP status {destination_status}"
+    )
+    assert check["response_time_ms"] >= 0
+    assert requested_urls == [created["url"]]
+
+    history = client.get(f"/services/{created['id']}/checks")
+    assert history.status_code == 200
+    assert history.json() == [check]
+
+
+def test_manual_check_is_allowed_for_inactive_service_without_activating_it(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested_urls = mock_manual_monitoring(monkeypatch, session_factory)
+    created = client.post(
+        "/services",
+        json=create_payload(name="Inactive manual check", is_active=False),
+    ).json()
+
+    response = client.post(f"/services/{created['id']}/checks")
+    service_after_check = client.get(f"/services/{created['id']}")
+
+    assert response.status_code == 201
+    assert response.json()["is_available"] is True
+    assert service_after_check.status_code == 200
+    assert service_after_check.json()["is_active"] is False
+    assert requested_urls == [created["url"]]
+
+
+@pytest.mark.parametrize("service_kind", ["missing", "other_owner"])
+def test_manual_check_returns_404_without_request_for_unowned_service(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    service_kind: str,
+) -> None:
+    requested_urls = mock_manual_monitoring(monkeypatch, session_factory)
+    if service_kind == "missing":
+        service_id = 999
+    else:
+        service_id = add_service_record(
+            session_factory,
+            "Another owner's service",
+            user_id=2,
+        )
+
+    response = client.post(f"/services/{service_id}/checks")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Service not found"}
+    assert requested_urls == []
+
+
+def test_manual_check_returns_generic_error_when_persistence_fails(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_manual_monitoring(monkeypatch, session_factory)
+    created = client.post("/services", json=create_payload()).json()
+
+    class FailCommitSession(Session):
+        def commit(self) -> None:
+            raise SQLAlchemyError("private database detail")
+
+    failing_factory = sessionmaker(
+        bind=session_factory.kw["bind"],
+        class_=FailCommitSession,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    monkeypatch.setattr(monitoring_service, "SessionLocal", failing_factory)
+
+    response = client.post(f"/services/{created['id']}/checks")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Unable to create service check"}
+    assert "private database detail" not in response.text
 
 
 def test_create_service_persists_service_for_development_owner(client: TestClient) -> None:

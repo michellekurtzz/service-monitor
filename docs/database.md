@@ -33,7 +33,7 @@ Each service belongs to one user. `is_active` controls automatic monitoring; it 
 
 ### `service_checks`
 
-Stores the result and timing of availability checks. The automatic monitoring sweep attempts one record for each active service it checks. It persists a row for both available and unavailable outcomes when persistence succeeds. There is no manual-check API. The history API is `GET /services/{service_id}/checks`; it returns a service's checks newest first with optional availability and timezone-aware date filters, plus limit/offset pagination.
+Stores the result and timing of availability checks. The automatic monitoring sweep attempts one record for each active service it checks. An owned service can also be checked immediately through `POST /services/{service_id}/checks`, even when `is_active` is false; a manual check does not change that setting. Both automatic and manual checks use the same result format and history. The history API is `GET /services/{service_id}/checks`; it returns a service's checks newest first with optional availability and timezone-aware date filters, plus limit/offset pagination.
 
 | Column | Type | Constraints and purpose |
 | --- | --- | --- |
@@ -111,6 +111,6 @@ To inspect which revision a particular configured database has applied:
 
 Authentication is not implemented. The service API scopes operations to the one existing user selected by the server-side `SERVICE_MONITOR_DEV_USER_ID` setting; clients cannot choose the owner. There is no registration endpoint or seed script, so the development-owner row must be provisioned through trusted local database setup before its ID is configured. The API returns `503` if the setting is missing or the row does not exist. This is a local development arrangement, not per-user authentication.
 
-The service-check history endpoint is scoped to services belonging to that configured owner. It does not expose checks for services owned by another user.
+The service-check history and manual-check endpoints are scoped to services belonging to that configured owner. They do not expose checks for services owned by another user. Manual checks run immediately and return `201` when the result is persisted. A destination HTTP error, timeout, connection failure, or rejected SSRF destination is recorded as an unavailable check; it does not by itself cause an API error. A failure to persist the result is an internal API error.
 
 The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects only rows where `services.is_active` is true, checks them, and attempts to persist a `service_checks` row for each result. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.

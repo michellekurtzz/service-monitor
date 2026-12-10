@@ -60,9 +60,7 @@ def run_monitoring_sweep(
 ) -> MonitoringSweepResult:
     """Check all active services once without relying on a FastAPI request."""
 
-    timeout = settings.monitoring_timeout_seconds if timeout_seconds is None else timeout_seconds
-    if not isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout_seconds must be a finite value greater than zero")
+    timeout = _validated_timeout(timeout_seconds)
 
     sweep_started_at = monotonic()
     try:
@@ -82,11 +80,7 @@ def run_monitoring_sweep(
     persistence_failures = 0
 
     if active_services:
-        with Client(
-            transport=transport,
-            timeout=Timeout(timeout),
-            follow_redirects=False,
-        ) as client:
+        with _monitoring_client(timeout, transport) as client:
             for service_id, url in active_services:
                 outcome = _check_url(client, service_id, url, timeout)
                 if outcome.is_available:
@@ -95,14 +89,7 @@ def run_monitoring_sweep(
                     unavailable_count += 1
 
                 try:
-                    check = ServiceCheck(
-                        service_id=service_id,
-                        is_available=outcome.is_available,
-                        status_code=outcome.status_code,
-                        response_time_ms=outcome.response_time_ms,
-                        error_message=outcome.error_message,
-                    )
-                    _persist_check(session_factory, check)
+                    _persist_check(session_factory, _service_check(service_id, outcome))
                 except Exception as error:
                     persistence_failures += 1
                     logger.error(
@@ -133,6 +120,59 @@ def run_monitoring_sweep(
         duration_ms,
     )
     return result
+
+
+def run_single_service_check(
+    service_id: int,
+    url: str,
+    session_factory: SessionFactory | None = None,
+    *,
+    timeout_seconds: float | None = None,
+    transport: BaseTransport | None = None,
+) -> ServiceCheck:
+    """Check and persist one service, whether or not automatic monitoring is active."""
+
+    timeout = _validated_timeout(timeout_seconds)
+    factory = SessionLocal if session_factory is None else session_factory
+    with _monitoring_client(timeout, transport) as client:
+        outcome = _check_url(client, service_id, url, timeout)
+
+    return _persist_check(
+        factory,
+        _service_check(service_id, outcome),
+        load_generated_fields=True,
+    )
+
+
+def _monitoring_client(timeout_seconds: float, transport: BaseTransport | None) -> Client:
+    """Create the HTTP client with the shared monitoring timeout and redirect policy."""
+
+    return Client(
+        transport=transport,
+        timeout=Timeout(timeout_seconds),
+        follow_redirects=False,
+    )
+
+
+def _validated_timeout(timeout_seconds: float | None) -> float:
+    """Return the configured or supplied finite, positive request timeout."""
+
+    timeout = settings.monitoring_timeout_seconds if timeout_seconds is None else timeout_seconds
+    if not isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout_seconds must be a finite value greater than zero")
+    return timeout
+
+
+def _service_check(service_id: int, outcome: _CheckOutcome) -> ServiceCheck:
+    """Build the persisted model from a shared monitoring outcome."""
+
+    return ServiceCheck(
+        service_id=service_id,
+        is_available=outcome.is_available,
+        status_code=outcome.status_code,
+        response_time_ms=outcome.response_time_ms,
+        error_message=outcome.error_message,
+    )
 
 
 def _get_active_services(session_factory: SessionFactory) -> list[tuple[int, str]]:
@@ -262,13 +302,21 @@ def _elapsed_milliseconds(started_at: float) -> int:
     return max(0, round((monotonic() - started_at) * 1000))
 
 
-def _persist_check(session_factory: SessionFactory, check: ServiceCheck) -> None:
-    """Persist one result in its own transaction and roll back failures."""
+def _persist_check(
+    session_factory: SessionFactory,
+    check: ServiceCheck,
+    *,
+    load_generated_fields: bool = False,
+) -> ServiceCheck:
+    """Persist one result, optionally loading its generated fields before close."""
 
     db = session_factory()
     try:
         db.add(check)
         db.commit()
+        if load_generated_fields:
+            db.refresh(check)
+        return check
     except Exception:
         db.rollback()
         raise

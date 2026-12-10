@@ -7,6 +7,7 @@ Service Monitor is an academic project developed to practice backend development
 - `GET /health` and `GET /health/db` health endpoints.
 - Service registration and management through create, list, retrieve, update, and delete endpoints for the configured development owner.
 - Automatic availability checks for active services, with request timeouts, no redirect following, and per-service failure isolation.
+- Immediate manual checks for owned services, including inactive services, without changing their automatic monitoring setting.
 - Periodic execution of the monitoring sweep using a process-local APScheduler job.
 - Monitoring results stored in PostgreSQL when persistence succeeds. Each result is persisted separately when possible; persistence failures are logged and do not stop later checks.
 - SQLAlchemy models and Alembic migrations for users, services, service checks, and incidents.
@@ -17,7 +18,6 @@ HTTP responses with status codes from 200 through 399 count as available. Other 
 ## Future improvements
 
 - User registration, login, password hashing, authentication, and per-user authorization are not implemented. The API is unauthenticated and uses one configured development owner. Expose it only in a trusted local development environment.
-- Manual check endpoints are not implemented; checks currently run automatically. The check-history endpoint supports filtering and pagination.
 - The incident table exists, but incident creation, resolution, and API workflows are not implemented. Failed checks do not currently create incidents.
 - The frontend directories are scaffolding; a React application and dashboard are not implemented.
 - Notifications, reporting, multi-process scheduling, and production deployment are outside the current scope.
@@ -110,6 +110,7 @@ The interactive Swagger UI is available at <http://127.0.0.1:8000/docs>. The API
 | `POST` | `/services` | Create a service for the configured development owner. |
 | `GET` | `/services` | List that owner's services; optionally filter with `?is_active=true` or `?is_active=false`. |
 | `GET` | `/services/{service_id}` | Retrieve one of that owner's services. |
+| `POST` | `/services/{service_id}/checks` | Immediately check one of that owner's services and store the result. |
 | `GET` | `/services/{service_id}/checks` | Retrieve paginated monitoring history for one of that owner's services. |
 | `PATCH` | `/services/{service_id}` | Update one of that owner's services. |
 | `DELETE` | `/services/{service_id}` | Delete a service and its related check and incident records. |
@@ -128,6 +129,10 @@ The interactive Swagger UI is available at <http://127.0.0.1:8000/docs>. The API
 ```
 
 Test this request through the [Swagger UI](http://127.0.0.1:8000/docs).
+
+### Manual checks
+
+`POST /services/{service_id}/checks` runs a check immediately using the URL already stored for that service; the request has no body. It can check an inactive service without changing `is_active`. If the result is persisted, the API returns `201` even when the destination returns an HTTP error or the request times out or cannot connect. These results appear in the same history returned by `GET /services/{service_id}/checks`.
 
 ### Monitoring history
 

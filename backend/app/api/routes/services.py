@@ -1,5 +1,6 @@
 """CRUD endpoints for services owned by the development account."""
 
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -11,6 +12,7 @@ from app.core.config import settings
 from app.database.session import get_db
 from app.models import Service, User
 from app.schemas import ServiceCheckRead, ServiceCreate, ServiceRead, ServiceUpdate
+from app.services.monitoring_service import run_single_service_check
 from app.services.service_check_service import list_service_checks
 from app.services.service_service import (
     create_service as create_service_record,
@@ -22,6 +24,7 @@ from app.services.service_service import (
 
 router = APIRouter()
 DatabaseSession = Annotated[Session, Depends(get_db)]
+logger = logging.getLogger(__name__)
 
 
 def get_development_owner_id(db: DatabaseSession) -> int:
@@ -130,7 +133,10 @@ def read_service_checks(
     try:
         service = get_service(db, service_id, owner_id)
         if service is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Service not found",
+            )
         return list_service_checks(
             db,
             service_id,
@@ -148,6 +154,45 @@ def read_service_checks(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to retrieve service checks",
+        ) from None
+
+
+@router.post(
+    "/{service_id}/checks",
+    response_model=ServiceCheckRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_service_check(
+    service_id: int,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+) -> ServiceCheckRead:
+    """Run and persist an immediate check for one owned service."""
+
+    try:
+        service = get_service(db, service_id, owner_id)
+        if service is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+
+        checked_service_id = service.id
+        service_url = service.url
+        db.rollback()
+        return run_single_service_check(checked_service_id, service_url)
+    except HTTPException:
+        raise
+    except Exception as error:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.error(
+            "Manual service check failed: service_id=%s exception_type=%s",
+            service_id,
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to create service check",
         ) from None
 
 

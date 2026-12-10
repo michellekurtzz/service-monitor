@@ -24,7 +24,10 @@ with patch.dict(
     from app.database.base import Base
     from app.models import Service, ServiceCheck, User
     from app.services import monitoring_service
-    from app.services.monitoring_service import run_monitoring_sweep
+    from app.services.monitoring_service import (
+        run_monitoring_sweep,
+        run_single_service_check,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -142,6 +145,151 @@ def test_successful_response_is_persisted(
     assert check.status_code == 200
     assert check.response_time_ms is not None and check.response_time_ms >= 0
     assert check.error_message is None
+
+
+def test_single_service_check_returns_persisted_record_with_generated_fields(
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service(session_factory, "Manual available")
+    expiring_factory = sessionmaker(
+        bind=session_factory.kw["bind"],
+        autoflush=False,
+        expire_on_commit=True,
+    )
+
+    check = run_single_service_check(
+        service_id,
+        "https://example.test/",
+        expiring_factory,
+        transport=transport_for(
+            lambda request: httpx2.Response(200, request=request),
+        ),
+    )
+
+    [persisted_check] = read_checks(session_factory)
+    assert check.id == persisted_check.id
+    assert check.checked_at is not None
+    assert check.service_id == service_id
+    assert check.is_available is True
+    assert check.status_code == 200
+    assert check.error_message is None
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_available"),
+    [(200, True), (500, False)],
+)
+def test_single_service_check_persists_destination_status(
+    session_factory: sessionmaker[Session],
+    status_code: int,
+    expected_available: bool,
+) -> None:
+    service_id = add_service(session_factory, f"Manual status {status_code}")
+
+    check = run_single_service_check(
+        service_id,
+        "https://example.test/",
+        session_factory,
+        transport=transport_for(
+            lambda request: httpx2.Response(status_code, request=request),
+        ),
+    )
+
+    assert check.status_code == status_code
+    assert check.is_available is expected_available
+    assert check.error_message == (
+        None if expected_available else f"HTTP status {status_code}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_message"),
+    [("timeout", "Request timed out"), ("connection", "Connection failed")],
+)
+def test_single_service_check_persists_request_failures(
+    session_factory: sessionmaker[Session],
+    failure: str,
+    expected_message: str,
+) -> None:
+    service_id = add_service(session_factory, f"Manual {failure}")
+
+    def fail_request(request: httpx2.Request) -> httpx2.Response:
+        if failure == "timeout":
+            raise httpx2.ReadTimeout("private request detail", request=request)
+        raise httpx2.ConnectError("private request detail", request=request)
+
+    check = run_single_service_check(
+        service_id,
+        "https://example.test/",
+        session_factory,
+        transport=transport_for(fail_request),
+    )
+
+    assert check.is_available is False
+    assert check.status_code is None
+    assert check.error_message == expected_message
+    assert "private request detail" not in check.error_message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8080/health",
+        "https://manual-user-marker:manual-password-marker@example.test/health",
+    ],
+)
+def test_single_service_check_rejects_unsafe_destination_before_request(
+    session_factory: sessionmaker[Session],
+    url: str,
+) -> None:
+    service_id = add_service(session_factory, "Manual rejected URL", url)
+    requested_urls: list[str] = []
+
+    check = run_single_service_check(
+        service_id,
+        url,
+        session_factory,
+        transport=transport_for(
+            lambda request: (
+                requested_urls.append(str(request.url))
+                or httpx2.Response(200, request=request)
+            ),
+        ),
+    )
+
+    assert requested_urls == []
+    assert check.is_available is False
+    assert check.status_code is None
+    assert check.error_message == "Monitoring destination is not public"
+    assert "manual-user-marker" not in check.error_message
+    assert "manual-password-marker" not in check.error_message
+
+
+def test_single_service_check_propagates_persistence_failure(
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service(session_factory, "Manual persistence failure")
+
+    class FailCommitSession(Session):
+        def commit(self) -> None:
+            raise SQLAlchemyError("private database detail")
+
+    failing_factory = sessionmaker(
+        bind=session_factory.kw["bind"],
+        class_=FailCommitSession,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    with pytest.raises(SQLAlchemyError, match="private database detail"):
+        run_single_service_check(
+            service_id,
+            "https://example.test/",
+            failing_factory,
+            transport=transport_for(
+                lambda request: httpx2.Response(200, request=request),
+            ),
+        )
 
 
 def test_configured_timeout_is_applied_to_the_http_request(
