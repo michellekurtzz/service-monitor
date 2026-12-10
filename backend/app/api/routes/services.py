@@ -1,0 +1,155 @@
+"""CRUD endpoints for services owned by the development account."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.database.session import get_db
+from app.models import Service, User
+from app.schemas import ServiceCreate, ServiceRead, ServiceUpdate
+from app.services.service_service import (
+    create_service as create_service_record,
+    delete_service as delete_service_record,
+    get_service,
+    list_services,
+    update_service as update_service_record,
+)
+
+router = APIRouter()
+DatabaseSession = Annotated[Session, Depends(get_db)]
+
+
+def get_development_owner_id(db: DatabaseSession) -> int:
+    """Resolve the one server-configured owner used until authentication exists."""
+
+    owner_id = settings.service_monitor_dev_user_id
+    if owner_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Development service owner is not configured",
+        )
+    try:
+        owner_exists = db.get(User, owner_id) is not None
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Development service owner is unavailable",
+        ) from None
+    if not owner_exists:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Development service owner is not configured",
+        )
+    return owner_id
+
+
+DevelopmentOwnerId = Annotated[int, Depends(get_development_owner_id)]
+
+
+@router.post("", response_model=ServiceRead, status_code=status.HTTP_201_CREATED)
+def create_service(
+    payload: ServiceCreate,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+) -> ServiceRead:
+    """Create a service belonging to the configured development owner."""
+
+    try:
+        return create_service_record(db, owner_id, payload)
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to create service",
+        ) from None
+
+
+@router.get("", response_model=list[ServiceRead])
+def read_services(
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+    is_active: Annotated[bool | None, Query()] = None,
+) -> list[Service]:
+    """List services owned by the configured development account."""
+
+    try:
+        return list_services(db, owner_id, is_active)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to retrieve services",
+        ) from None
+
+
+@router.get("/{service_id}", response_model=ServiceRead)
+def read_service(
+    service_id: int,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+) -> Service:
+    """Retrieve a service owned by the configured development account."""
+
+    try:
+        service = get_service(db, service_id, owner_id)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to retrieve service",
+        ) from None
+    if service is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+    return service
+
+
+@router.patch("/{service_id}", response_model=ServiceRead)
+def update_service(
+    service_id: int,
+    payload: ServiceUpdate,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+) -> ServiceRead:
+    """Update only supplied fields of a service owned by the development account."""
+
+    try:
+        service = get_service(db, service_id, owner_id)
+        if service is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+
+        return update_service_record(db, service, payload)
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to update service",
+        ) from None
+
+
+@router.delete("/{service_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_service(
+    service_id: int,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+) -> Response:
+    """Delete an owned service and its cascading history records."""
+
+    try:
+        service = get_service(db, service_id, owner_id)
+        if service is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+        delete_service_record(db, service)
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to delete service",
+        ) from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

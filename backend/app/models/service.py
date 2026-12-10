@@ -5,7 +5,17 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, Identity, Index, Integer, String, Text, text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    String,
+    Text,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
@@ -17,7 +27,7 @@ if TYPE_CHECKING:
 
 
 class Service(Base):
-    """A URL registered and owned by one user."""
+    """A URL registered by one user, with a monitoring-enabled flag."""
 
     __tablename__ = "services"
     __table_args__ = (Index("ix_services_user_id", "user_id"),)
@@ -30,6 +40,12 @@ class Service(Base):
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
