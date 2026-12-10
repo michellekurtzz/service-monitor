@@ -32,3 +32,20 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Python tooling
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local database files and dumps
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.sql.gz
+
+# Build and distribution output
+build/
+dist/

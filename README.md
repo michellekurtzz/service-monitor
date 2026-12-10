@@ -1,105 +1,159 @@
 # Service Monitor
 
-## Project Overview
+Service Monitor is an academic project developed to practice backend development, database modeling, and automated service monitoring with Python. The API registers services for a configured development owner, checks active services periodically, and stores monitoring results in PostgreSQL.
 
-Service Monitor is a study project developed to practice full-stack software development. The planned application will let users register services, check their availability manually, review check history, and manage incidents related to service failures.
+## Current features
 
-## Purpose and Learning Objectives
+- `GET /health` and `GET /health/db` health endpoints.
+- Service registration and management through create, list, retrieve, update, and delete endpoints for the configured development owner.
+- Automatic availability checks for active services, with request timeouts, no redirect following, and per-service failure isolation.
+- Periodic execution of the monitoring sweep using a process-local APScheduler job.
+- Monitoring results stored in PostgreSQL when persistence succeeds. Each result is persisted separately when possible; persistence failures are logged and do not stop later checks.
+- SQLAlchemy models and Alembic migrations for users, services, service checks, and incidents.
+- Automated tests for the API, monitoring engine, and scheduler, written with Pytest.
 
-The project provides practical experience with frontend and backend communication, relational database design, REST APIs, basic authentication and authorization, data validation, application organization, automated testing, and a Git and Docker development workflow.
+HTTP responses with status codes from 200 through 399 count as available. Other status codes and request failures count as unavailable. Monitoring history is persisted, but there is not yet an API endpoint for reading check history.
 
-## Planned Features
+## Future improvements
 
-The following features are planned and have not yet been implemented:
+- User registration, login, password hashing, authentication, and per-user authorization are not implemented. The API is unauthenticated and uses one configured development owner. Expose it only in a trusted local development environment.
+- Manual check endpoints and check-history endpoints are not implemented; checks currently run automatically.
+- The incident table exists, but incident creation, resolution, and API workflows are not implemented. Failed checks do not currently create incidents.
+- The frontend directories are scaffolding; a React application and dashboard are not implemented.
+- Notifications, reporting, multi-process scheduling, and production deployment are outside the current scope.
 
-- User registration, login, password hashing, and protected API endpoints.
-- Service creation, listing, details, editing, and deletion, with records restricted to their owners.
-- Manual HTTP availability checks that record the result, status code, response time, and timestamp, with recent check history.
-- Incidents associated with failed checks, including status updates and resolution records.
-- A dashboard showing service counts and status, plus recent incidents.
+## Technologies used
 
-Automated monitoring schedules, notifications, and complex reporting are outside the initial scope.
+- **Backend:** Python 3.14, FastAPI, Pydantic Settings, synchronous SQLAlchemy
+- **Database:** PostgreSQL 18, Alembic
+- **Scheduling:** APScheduler 3.x (`>=3.11.3,<4`) with a process-local background scheduler
+- **HTTP checks:** `httpx2`
+- **Frontend scaffold:** React, Vite, TypeScript, and CSS (not implemented yet)
+- **Development:** Docker Compose, Pytest
 
-## Technology Stack
-
-- **Frontend:** React, Vite, TypeScript, CSS
-- **Backend:** Python, FastAPI, Pydantic, SQLAlchemy
-- **Database:** PostgreSQL, Alembic
-- **Development tools:** Docker Compose, Git, GitHub, Pytest
-
-## Development Requirements
-
-- Python 3.10 or later.
-- Docker Desktop with Docker Compose to run the PostgreSQL development database.
-
-## Getting Started
-
-Run these commands from the repository root in PowerShell. After copying `.env.example`, replace
-the `POSTGRES_PASSWORD` placeholder in `.env` with a local password.
-
-```powershell
-Copy-Item .env.example .env
-python -m venv backend/.venv
-.\backend\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
-docker compose up -d db
-Push-Location backend
-.\.venv\Scripts\python.exe -m alembic upgrade head
-Pop-Location
-```
-
-## Architecture Overview
-
-The application will use a separate frontend and backend, with the backend organized as a modular monolith.
-
-The frontend will handle the user interface and communication with the API. The backend will manage API endpoints, authentication, business logic, and database access. PostgreSQL will be used for data persistence.
-
-Backend modules will be organized around `api`, `core`, `database`, `models`, `schemas`, and `services`. Frontend modules will use `pages`, `components`, `services`, `hooks`, `types`, and `styles` as needed.
-
-The structure is intended to remain straightforward and avoid unnecessary abstractions.
-
-## Repository Structure
-
-The initial directory structure is in place. The repository also contains the database foundation summarized in Project Status.
+## Project structure
 
 ```text
-frontend/
-└── src/
-    ├── components/
-    ├── hooks/
-    ├── pages/
-    ├── services/
-    ├── styles/
-    └── types/
-
-backend/
-├── app/
-│   ├── api/
-│   │   └── routes/
-│   ├── core/
-│   ├── database/
-│   ├── models/
-│   ├── schemas/
-│   └── services/
-├── alembic/
-└── tests/
-
-database/
-└── scripts/
-
-docs/
+service-monitor/
+├── backend/
+│   ├── app/
+│   │   ├── api/routes/       # Health and service routes
+│   │   ├── core/             # Settings and scheduler
+│   │   ├── database/         # SQLAlchemy base and session
+│   │   ├── models/           # User, service, check, and incident models
+│   │   ├── schemas/          # Service request and response schemas
+│   │   └── services/         # Service CRUD and monitoring engine
+│   ├── alembic/versions/     # Checked-in schema revisions
+│   ├── tests/                # API, scheduler, and monitoring tests
+│   ├── alembic.ini
+│   └── requirements.txt
+├── database/scripts/         # Empty setup-script directory
+├── docs/database.md
+├── frontend/src/             # Empty frontend scaffold directories
+├── compose.yaml
+├── pytest.ini
+├── .env.example
+└── README.md
 ```
 
-## Project Status
+## How to run locally
 
-### Implemented database foundation
+The following commands are for PowerShell from the repository root. Copy the example environment file, then edit `.env` locally and set a private `POSTGRES_PASSWORD`. Before using service endpoints, create the initial development-owner row in `users` manually through a local database client such as DBeaver, then set `SERVICE_MONITOR_DEV_USER_ID` to that row's ID. There is currently no registration endpoint or seed script; the API returns `503` if the setting is missing or does not identify an existing user. Do not commit `.env`.
 
-- The initial repository structure and documentation are in place.
-- The Python backend environment and dependencies are configured.
-- PostgreSQL is configured and running through Docker Compose.
-- SQLAlchemy models for users, services, service checks, and incidents have been implemented.
-- The SQLAlchemy database connection has been verified.
-- The initial Alembic migration has been generated and applied. The local database contains the four application tables.
+Create the virtual environment and install backend dependencies:
 
-### Planned application features
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+```
 
-Authentication, API endpoints, service management, availability checks, incident management, and the frontend are not yet implemented. The dashboard and other features listed above also remain planned.
+Start PostgreSQL 18 with the repository's `compose.yaml`. The database is available on `127.0.0.1:5433` and its data is stored in the `postgres_data` Docker volume.
+
+```powershell
+docker compose up -d db
+```
+
+Apply the checked-in Alembic migrations and, if needed, inspect the database revision:
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini upgrade head
+.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini current
+```
+
+## Environment variables
+
+| Variable | Purpose | Default or expected configuration |
+| --- | --- | --- |
+| `POSTGRES_DB` | PostgreSQL database name used by the application. | No application default; configure it. `.env.example` uses `service_monitor`, which also matches the Compose fallback. |
+| `POSTGRES_USER` | PostgreSQL role used by the application. | No application default; configure it. `.env.example` uses `service_monitor`, which also matches the Compose fallback. |
+| `POSTGRES_PASSWORD` | Password for the PostgreSQL role. | No default; set a private local value. `.env.example` contains a placeholder. |
+| `SERVICE_MONITOR_DEV_USER_ID` | Existing `users.id` that owns services until authentication is implemented. | Unset by default; set it to a positive ID for an existing user before using `/services`. |
+| `MONITORING_INTERVAL_SECONDS` | Time between automatic monitoring sweeps. | Defaults to 60 seconds; `.env.example` sets `60`. Must be a positive whole number. |
+| `MONITORING_TIMEOUT_SECONDS` | Timeout, in seconds, applied to each monitoring request's connection, read, write, and pool operations. | Defaults to 10 seconds; `.env.example` includes a commented example of `10`. Must be greater than zero. |
+
+## Start the API
+
+Activate the virtual environment and start Uvicorn from the repository root:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn app.main:app --app-dir backend --reload
+```
+
+The interactive Swagger UI is available at <http://127.0.0.1:8000/docs>. The API routes currently include:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Check that the application process is responding. |
+| `GET` | `/health/db` | Check database connectivity. |
+| `POST` | `/services` | Create a service for the configured development owner. |
+| `GET` | `/services` | List that owner's services; optionally filter with `?is_active=true` or `?is_active=false`. |
+| `GET` | `/services/{service_id}` | Retrieve one of that owner's services. |
+| `PATCH` | `/services/{service_id}` | Update one of that owner's services. |
+| `DELETE` | `/services/{service_id}` | Delete a service and its related check and incident records. |
+
+### Create a monitored service
+
+`POST /services` accepts this JSON payload and creates the service for the configured development owner:
+
+```json
+{
+  "name": "Google",
+  "url": "https://www.google.com",
+  "description": "Website monitoring",
+  "is_active": true
+}
+```
+
+Test this request through the [Swagger UI](http://127.0.0.1:8000/docs).
+
+## How monitoring works
+
+The FastAPI lifespan starts one process-local APScheduler instance when the application starts and waits for its synchronous monitoring job to finish during shutdown. The first sweep runs after the configured interval; later sweeps run at that interval. Each sweep sends HTTP GET requests to services whose `is_active` value is `true`, one at a time, and attempts to persist a separate `service_checks` row for each result. Persistence failures are logged and do not prevent subsequent service checks from continuing. The recorded response time measures the request through receipt of the response headers; the response body is not downloaded. The check history is in PostgreSQL but is not currently exposed through the API.
+
+See the environment-variable table for the monitoring interval and request-timeout defaults. The scheduler prevents overlapping instances of this job within this one application process. Multiple application processes are not coordinated and are not supported by this project.
+
+## Run the tests
+
+From the repository root, with the virtual environment active:
+
+```powershell
+python -m pytest -v -p no:cacheprovider
+```
+
+The root `pytest.ini` sets `backend` as the import path and `backend/tests` as the test directory.
+
+## Stop the local services
+
+Stop the API with `Ctrl+C` in the terminal running Uvicorn. Stop the PostgreSQL container from the repository root with:
+
+```powershell
+docker compose down
+```
+
+This stops and removes the container while preserving the `postgres_data` named volume. The volume and its database data are removed only if you explicitly run `docker compose down -v`.
+
+## Database documentation
+
+See [docs/database.md](docs/database.md) for the current tables, relationships, constraints, indexes, and migration chain.

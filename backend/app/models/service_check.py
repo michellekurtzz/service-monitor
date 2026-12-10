@@ -1,4 +1,4 @@
-"""Model for one manual availability check result."""
+"""Model for one availability check result."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class ServiceCheck(Base):
-    """The recorded outcome and timing of a manual service check."""
+    """The recorded outcome and timing of a service availability check."""
 
     __tablename__ = "service_checks"
     __table_args__ = (

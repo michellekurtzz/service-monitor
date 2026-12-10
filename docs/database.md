@@ -1,144 +1,114 @@
-# Initial Database Design
+# Database
 
-## 1. Database overview
+Service Monitor currently defines four PostgreSQL tables: `users`, `services`, `service_checks`, and `incidents`. SQLAlchemy models are in `backend/app/models/`; the schema is created and updated by the checked-in Alembic revisions in `backend/alembic/versions/`.
 
-This document describes the relational model for the initial Service Monitor application. It has four tables: `users`, `services`, `service_checks`, and `incidents`. The model uses PostgreSQL primary keys and foreign keys to represent ownership and history. The four SQLAlchemy models have been implemented, and the initial Alembic migration has been generated and applied. The local PostgreSQL database contains the four application tables.
-
-All identifiers use PostgreSQL `INTEGER` identity columns. All date and time fields use `TIMESTAMPTZ` and represent UTC instants. Creation timestamps default to `CURRENT_TIMESTAMP`. The application should use timezone-aware values and keep its clock behavior consistent with UTC.
-
-## 2. Tables and fields
+## Tables
 
 ### `users`
 
-Stores registered application users.
+Stores user records that own services. Registration and authentication are not implemented, but the table is part of the database model.
 
-| Field | PostgreSQL type | Constraints and purpose |
+| Column | Type | Constraints and purpose |
 | --- | --- | --- |
-| `id` | `INTEGER` | Primary key; generated identity. |
+| `id` | `INTEGER` | Generated primary key. |
 | `name` | `VARCHAR(100)` | Required display name. |
-| `email` | `VARCHAR(254)` | Required and unique. The application should normalize email addresses, for example by trimming whitespace and storing lowercase values, before insertion. |
-| `password_hash` | `VARCHAR(255)` | Required password hash; store a password hash such as an Argon2id encoded hash, never a plaintext password. |
+| `email` | `VARCHAR(254)` | Required and unique. |
+| `password_hash` | `VARCHAR(255)` | Required password-hash field; there is no current registration flow that populates it. |
 | `created_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP`. |
 
 ### `services`
 
-Stores services registered by users. Each row belongs to exactly one user.
+Each service belongs to one user. `is_active` controls automatic monitoring; it does not represent the service's current availability. Inactive services remain stored but are omitted from monitoring sweeps.
 
-| Field | PostgreSQL type | Constraints and purpose |
+| Column | Type | Constraints and purpose |
 | --- | --- | --- |
-| `id` | `INTEGER` | Primary key; generated identity. |
-| `user_id` | `INTEGER` | Required foreign key to `users.id`; indexed. Deleting the user cascades to this service. |
+| `id` | `INTEGER` | Generated primary key. |
+| `user_id` | `INTEGER` | Required foreign key to `users.id`, with `ON DELETE CASCADE`. |
 | `name` | `VARCHAR(150)` | Required service name. |
-| `url` | `TEXT` | Required URL. Validate the URL in the application before saving it. |
-| `description` | `TEXT` | Optional description; `NULL` when omitted. |
+| `url` | `TEXT` | Required URL. |
+| `description` | `TEXT` | Optional description. |
+| `is_active` | `BOOLEAN` | Required; defaults to `TRUE`. Added by the second Alembic revision. |
 | `created_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP`. |
-| `updated_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP` on insertion and is updated by the application when service information changes. No database trigger is needed. |
+| `updated_at` | `TIMESTAMPTZ` | Required; defaults on insert and is updated by SQLAlchemy when the row changes. |
 
 ### `service_checks`
 
-Stores the history of manual availability checks. Each row belongs to exactly one service.
+Stores the result and timing of availability checks. The automatic monitoring sweep attempts one record for each active service it checks. It persists a row for both available and unavailable outcomes when persistence succeeds. There is no manual-check or check-history API yet.
 
-| Field | PostgreSQL type | Constraints and purpose |
+| Column | Type | Constraints and purpose |
 | --- | --- | --- |
-| `id` | `INTEGER` | Primary key; generated identity. |
-| `service_id` | `INTEGER` | Required foreign key to `services.id`. Deleting the service cascades to its checks. |
-| `is_available` | `BOOLEAN` | Required result of the check. |
-| `status_code` | `SMALLINT` | Optional HTTP status code. It is `NULL` if no HTTP response was received; when present, it should be in the range 100–599. |
-| `response_time_ms` | `INTEGER` | Optional response time in milliseconds; when present, it must be zero or greater. |
-| `error_message` | `TEXT` | Optional concise description of a request failure. |
+| `id` | `INTEGER` | Generated primary key. |
+| `service_id` | `INTEGER` | Required foreign key to `services.id`, with `ON DELETE CASCADE`. |
+| `is_available` | `BOOLEAN` | Required result; HTTP status codes 200–399 count as available. |
+| `status_code` | `SMALLINT` | Optional; `NULL` when no HTTP response was received, otherwise constrained to 100–599. |
+| `response_time_ms` | `INTEGER` | Optional; when present, constrained to zero or greater. Measures time through receipt of response headers; the response body is not downloaded. |
+| `error_message` | `TEXT` | Optional concise description of an unavailable result. |
 | `checked_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP`. |
+
+The monitoring engine uses a configured request timeout and does not follow redirects. A timeout, connection failure, invalid URL, or other request failure that receives no HTTP response is stored as unavailable without a status code when that result can be persisted. An HTTP response with an error status is stored as unavailable with its status code. A failed database write is logged and isolated so the sweep can continue with other services.
 
 ### `incidents`
 
-Stores incidents associated with services. Each row belongs to exactly one service.
+Stores incident records associated with services. The table and model exist, but there is no incident API or implemented workflow that creates or resolves incidents from monitoring results.
 
-| Field | PostgreSQL type | Constraints and purpose |
+| Column | Type | Constraints and purpose |
 | --- | --- | --- |
-| `id` | `INTEGER` | Primary key; generated identity. |
-| `service_id` | `INTEGER` | Required foreign key to `services.id`. Deleting the service cascades to its incidents. |
-| `title` | `VARCHAR(200)` | Required incident title. |
-| `description` | `TEXT` | Optional incident details; `NULL` when omitted. |
-| `status` | `VARCHAR(20)` | Required; defaults to `open`. The initial status values are `open` and `resolved`. |
+| `id` | `INTEGER` | Generated primary key. |
+| `service_id` | `INTEGER` | Required foreign key to `services.id`, with `ON DELETE CASCADE`. |
+| `title` | `VARCHAR(200)` | Required title. |
+| `description` | `TEXT` | Optional details. |
+| `status` | `VARCHAR(20)` | Required; defaults to `open`, and constrained to `open` or `resolved`. |
 | `opened_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP`. |
-| `resolved_at` | `TIMESTAMPTZ` | Optional; set when the incident is resolved and otherwise `NULL`. |
+| `resolved_at` | `TIMESTAMPTZ` | Optional; required for resolved incidents and `NULL` for open incidents. |
 
-## 3. Relationships
+## Relationships
 
-- One user can own zero or more services. Each service belongs to exactly one user.
-- One service can have zero or more check records. Each check belongs to exactly one service.
-- One service can have zero or more incidents. Each incident belongs to exactly one service.
-
-## 4. Entity relationship diagram
+- One user can own many services; each service belongs to one user.
+- One service can have many check records and many incidents.
+- Deleting a user cascades through its services, checks, and incidents. Deleting a service cascades to its checks and incidents.
 
 ```mermaid
 erDiagram
     USERS ||--o{ SERVICES : owns
     SERVICES ||--o{ SERVICE_CHECKS : has
     SERVICES ||--o{ INCIDENTS : has
-
-    USERS {
-        integer id PK
-        varchar name
-        varchar email UK
-        varchar password_hash
-        timestamptz created_at
-    }
-    SERVICES {
-        integer id PK
-        integer user_id FK
-        varchar name
-        text url
-        text description
-        timestamptz created_at
-        timestamptz updated_at
-    }
-    SERVICE_CHECKS {
-        integer id PK
-        integer service_id FK
-        boolean is_available
-        smallint status_code
-        integer response_time_ms
-        text error_message
-        timestamptz checked_at
-    }
-    INCIDENTS {
-        integer id PK
-        integer service_id FK
-        varchar title
-        text description
-        varchar status
-        timestamptz opened_at
-        timestamptz resolved_at
-    }
 ```
 
-## 5. Constraints and indexes
+## Constraints and indexes
 
-- Each table has a generated `id` primary key.
-- `users.email` is `NOT NULL` and has a unique constraint. PostgreSQL's unique constraint also provides an index for email lookups. Application-side normalization makes case variants consistent before this constraint is applied.
-- Required fields are `NOT NULL`; optional descriptions, response details, and `resolved_at` may be `NULL`.
-- Add an index on `services.user_id` for listing a user's services. PostgreSQL does not automatically index referencing foreign key columns.
-- Add a composite index on `service_checks (service_id, checked_at DESC)` for recent check history. It also supports lookups by `service_id`, so no separate index on that column is needed.
-- Add a composite index on `incidents (service_id, opened_at DESC)` for recent incidents. It also supports lookups by `service_id`, so no separate index on that column is needed.
-- Check constraints should limit non-null `status_code` values to 100–599, require non-null `response_time_ms` values to be zero or greater, and restrict `incidents.status` to `open` or `resolved`. Another incident check constraint enforces status and resolution timestamp consistency:
+- All tables use generated integer primary keys.
+- `users.email` has a unique constraint (`uq_users_email`).
+- `services.user_id` has the `ix_services_user_id` index.
+- `service_checks` has the descending composite index `ix_service_checks_service_checked_at` on `(service_id, checked_at)` for recent history queries.
+- `incidents` has the descending composite index `ix_incidents_service_opened_at` on `(service_id, opened_at)`.
+- `service_checks` constrains non-null `status_code` to 100–599 and non-null `response_time_ms` to zero or greater.
+- `incidents.status` is limited to `open` and `resolved`. `ck_incidents_resolution_consistency` requires an open incident to have no `resolved_at`, and a resolved incident to have one.
+- Service, check, and incident foreign keys use `ON DELETE CASCADE` as described above.
+- Date/time columns use timezone-aware `TIMESTAMPTZ`; database defaults use `CURRENT_TIMESTAMP`.
 
-  ```sql
-  CHECK (
-      (status = 'open' AND resolved_at IS NULL)
-      OR (status = 'resolved' AND resolved_at IS NOT NULL)
-  )
-  ```
-- The foreign key from `services.user_id` to `users.id` uses `ON DELETE CASCADE`. The foreign keys from `service_checks.service_id` and `incidents.service_id` to `services.id` also use `ON DELETE CASCADE`. Deleting a service permanently deletes its associated check history and incidents. Deleting a user permanently deletes their services and all associated checks and incidents. This design uses hard deletion and does not retain dependent history.
-- `TIMESTAMPTZ` stores timezone-aware instants; PostgreSQL normalizes them internally. Use UTC in the application and render timestamps in the user's local timezone only at the presentation layer.
+## Alembic migration state
 
-## 6. Basic business rules
+The repository contains this linear migration chain:
 
-- A user can read or modify only services they own. The API must scope service and related-record queries by the authenticated user's ID; the foreign key alone does not enforce user authorization.
-- Each manual check creates one `service_checks` row. HTTP responses from 200 through 399 are considered available; responses from 400 through 599, connection failures, and timeouts are considered unavailable. Do not automatically follow redirects. Store the response status code whenever an HTTP response is received; it is `NULL` when no response is received. Record an error description for request failures.
-- A failed check creates an incident with status `open` if that service does not already have an open incident. Further failed checks are still recorded, but do not create another open incident for that service. The initial implementation enforces this rule in application logic only. Simultaneous requests can both observe that no open incident exists and create duplicates; this is a known concurrency limitation.
-- A successful check does not resolve an incident automatically. Resolution is an explicit update: set status to `resolved` and set `resolved_at`. If reopened, set status to `open` and clear `resolved_at`; a database check constraint enforces this status and timestamp consistency.
-- The application updates `services.updated_at` when service details change. Other timestamps are assigned when their corresponding records are created or resolved.
+1. `85ffdd88661e` (`create_initial_tables`) creates `users`, `services`, `service_checks`, and `incidents`, including their initial constraints and indexes.
+2. `6a1f4cc09e27` (`add_service_is_active`) adds the non-null `services.is_active` column with a `TRUE` default. This is the current repository head.
 
-## Implementation note
+Apply all repository migrations from the project root with:
 
-The one-open-incident-per-service rule has a concurrency limitation because it is enforced only in application logic. The initial design intentionally does not add a partial unique index, triggers, locks, or additional infrastructure.
+```powershell
+.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini upgrade head
+```
+
+To inspect which revision a particular configured database has applied:
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini current
+```
+
+`upgrade head` brings that database to the checked-in head. The revision shown by `current` depends on the database being inspected.
+
+## Ownership and monitoring behavior
+
+Authentication is not implemented. The service API scopes operations to the one existing user selected by the server-side `SERVICE_MONITOR_DEV_USER_ID` setting; clients cannot choose the owner. There is no registration endpoint or seed script, so the development-owner row must be provisioned through trusted local database setup before its ID is configured. The API returns `503` if the setting is missing or the row does not exist. This is a local development arrangement, not per-user authentication.
+
+The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects only rows where `services.is_active` is true, checks them, and attempts to persist a `service_checks` row for each result. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.
