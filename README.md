@@ -12,12 +12,12 @@ Service Monitor is an academic project developed to practice backend development
 - SQLAlchemy models and Alembic migrations for users, services, service checks, and incidents.
 - Automated tests for the API, monitoring engine, and scheduler, written with Pytest.
 
-HTTP responses with status codes from 200 through 399 count as available. Other status codes and request failures count as unavailable. Monitoring history is persisted, but there is not yet an API endpoint for reading check history.
+HTTP responses with status codes from 200 through 399 count as available. Other status codes and request failures count as unavailable. Monitoring history can be read through `GET /services/{service_id}/checks`.
 
 ## Future improvements
 
 - User registration, login, password hashing, authentication, and per-user authorization are not implemented. The API is unauthenticated and uses one configured development owner. Expose it only in a trusted local development environment.
-- Manual check endpoints and check-history endpoints are not implemented; checks currently run automatically.
+- Manual check endpoints are not implemented; checks currently run automatically. The check-history endpoint supports filtering and pagination.
 - The incident table exists, but incident creation, resolution, and API workflows are not implemented. Failed checks do not currently create incidents.
 - The frontend directories are scaffolding; a React application and dashboard are not implemented.
 - Notifications, reporting, multi-process scheduling, and production deployment are outside the current scope.
@@ -110,6 +110,7 @@ The interactive Swagger UI is available at <http://127.0.0.1:8000/docs>. The API
 | `POST` | `/services` | Create a service for the configured development owner. |
 | `GET` | `/services` | List that owner's services; optionally filter with `?is_active=true` or `?is_active=false`. |
 | `GET` | `/services/{service_id}` | Retrieve one of that owner's services. |
+| `GET` | `/services/{service_id}/checks` | Retrieve paginated monitoring history for one of that owner's services. |
 | `PATCH` | `/services/{service_id}` | Update one of that owner's services. |
 | `DELETE` | `/services/{service_id}` | Delete a service and its related check and incident records. |
 
@@ -128,6 +129,34 @@ The interactive Swagger UI is available at <http://127.0.0.1:8000/docs>. The API
 
 Test this request through the [Swagger UI](http://127.0.0.1:8000/docs).
 
+### Monitoring history
+
+`GET /services/{service_id}/checks` returns checks for a service owned by the configured development owner. Results are ordered newest first, with check ID as a tie-breaker. The endpoint returns an empty list when the service has no checks and `404` when the service is missing or not owned by the configured user.
+
+| Query parameter | Purpose and default |
+| --- | --- |
+| `start_date` | Optional timezone-aware ISO 8601 datetime; inclusive lower bound. |
+| `end_date` | Optional timezone-aware ISO 8601 datetime; exclusive upper bound. |
+| `is_available` | Optional availability filter (`true` or `false`). |
+| `limit` | Page size; defaults to 50 and accepts values from 1 to 100. |
+| `offset` | Number of records to skip; defaults to 0 and must be nonnegative. |
+
+When both dates are provided, `start_date` must be earlier than `end_date`. The response is a list without a total-count field. For example:
+
+```json
+[
+  {
+    "id": 57,
+    "service_id": 12,
+    "is_available": true,
+    "status_code": 200,
+    "response_time_ms": 86,
+    "error_message": null,
+    "checked_at": "2026-01-01T12:00:00Z"
+  }
+]
+```
+
 ## How monitoring works
 
 The FastAPI lifespan starts one process-local APScheduler instance when the application starts and waits for its synchronous monitoring job to finish during shutdown. The first sweep runs after the configured interval, and subsequent sweeps run at the same interval.
@@ -138,7 +167,7 @@ New URLs containing embedded usernames or passwords are rejected. Legacy credent
 
 Before sending a request, the monitor checks literal IP addresses directly and resolves hostnames. It rejects destinations if any resulting IPv4 or IPv6 address is not globally routable. This is an initial SSRF safeguard: DNS results are not pinned to the HTTP connection, so DNS rebinding is still possible. DNS resolution is synchronous and is not covered by the HTTP request timeout.
 
-The recorded response time measures the time until the response headers are received. The response body is not downloaded. Monitoring history is stored in PostgreSQL but is not currently exposed through the API.
+The recorded response time measures the time until the response headers are received. The response body is not downloaded. Monitoring history is stored in PostgreSQL and can be retrieved through the service history endpoint above.
 
 See the environment-variable table for the monitoring interval and request-timeout defaults. Overlapping monitoring runs are skipped within this application process. Multiple application processes are not coordinated and are not supported by this project.
 

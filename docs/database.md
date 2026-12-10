@@ -33,7 +33,7 @@ Each service belongs to one user. `is_active` controls automatic monitoring; it 
 
 ### `service_checks`
 
-Stores the result and timing of availability checks. The automatic monitoring sweep attempts one record for each active service it checks. It persists a row for both available and unavailable outcomes when persistence succeeds. There is no manual-check or check-history API yet.
+Stores the result and timing of availability checks. The automatic monitoring sweep attempts one record for each active service it checks. It persists a row for both available and unavailable outcomes when persistence succeeds. There is no manual-check API. The history API is `GET /services/{service_id}/checks`; it returns a service's checks newest first with optional availability and timezone-aware date filters, plus limit/offset pagination.
 
 | Column | Type | Constraints and purpose |
 | --- | --- | --- |
@@ -110,5 +110,7 @@ To inspect which revision a particular configured database has applied:
 ## Ownership and monitoring behavior
 
 Authentication is not implemented. The service API scopes operations to the one existing user selected by the server-side `SERVICE_MONITOR_DEV_USER_ID` setting; clients cannot choose the owner. There is no registration endpoint or seed script, so the development-owner row must be provisioned through trusted local database setup before its ID is configured. The API returns `503` if the setting is missing or the row does not exist. This is a local development arrangement, not per-user authentication.
+
+The service-check history endpoint is scoped to services belonging to that configured owner. It does not expose checks for services owned by another user.
 
 The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects only rows where `services.is_active` is true, checks them, and attempts to persist a `service_checks` row for each result. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.

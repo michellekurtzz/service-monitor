@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Generator
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -22,7 +23,7 @@ with patch.dict(
     from app.api.routes.services import get_development_owner_id
     from app.database.base import Base
     from app.database.session import get_db
-    from app.models import Service, User
+    from app.models import Service, ServiceCheck, User
 
 
 @pytest.fixture
@@ -84,6 +85,368 @@ def create_payload(**overrides: object) -> dict[str, object]:
         "url": "https://example.com",
         **overrides,
     }
+
+
+def add_service_record(
+    session_factory: sessionmaker[Session],
+    name: str,
+    *,
+    user_id: int = 1,
+) -> int:
+    """Insert a service directly into the isolated API test database."""
+
+    with session_factory() as db:
+        if db.get(User, user_id) is None:
+            db.add(
+                User(
+                    id=user_id,
+                    name=f"Test owner {user_id}",
+                    email=f"owner-{user_id}@example.test",
+                    password_hash="test-only-placeholder",
+                )
+            )
+            db.flush()
+        service = Service(
+            user_id=user_id,
+            name=name,
+            url="https://example.test/",
+        )
+        db.add(service)
+        db.commit()
+        return service.id
+
+
+def add_service_check(
+    session_factory: sessionmaker[Session],
+    service_id: int,
+    checked_at: datetime,
+    *,
+    is_available: bool = True,
+) -> int:
+    """Insert a check with a controlled timestamp and return its ID."""
+
+    check = ServiceCheck(
+        service_id=service_id,
+        is_available=is_available,
+        status_code=200 if is_available else 503,
+        response_time_ms=42,
+        error_message=None if is_available else "HTTP status 503",
+        checked_at=checked_at,
+    )
+    with session_factory() as db:
+        db.add(check)
+        db.commit()
+        return check.id
+
+
+def test_service_check_history_returns_newest_first_with_expected_fields(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "History service")
+    older_time = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    newer_time = older_time + timedelta(hours=1)
+    older_id = add_service_check(session_factory, service_id, older_time)
+    newer_id = add_service_check(
+        session_factory,
+        service_id,
+        newer_time,
+        is_available=False,
+    )
+
+    response = client.get(f"/services/{service_id}/checks")
+
+    assert response.status_code == 200
+    checks = response.json()
+    assert [check["id"] for check in checks] == [newer_id, older_id]
+    assert set(checks[0]) == {
+        "id",
+        "service_id",
+        "is_available",
+        "status_code",
+        "response_time_ms",
+        "error_message",
+        "checked_at",
+    }
+    assert checks[0] == {
+        "id": newer_id,
+        "service_id": service_id,
+        "is_available": False,
+        "status_code": 503,
+        "response_time_ms": 42,
+        "error_message": "HTTP status 503",
+        "checked_at": checks[0]["checked_at"],
+    }
+
+
+def test_service_check_history_returns_empty_list_for_service_without_checks(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "No history")
+
+    response = client.get(f"/services/{service_id}/checks")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    ("availability_filter", "expected_availability"),
+    [("true", True), ("false", False)],
+)
+def test_service_check_history_filters_by_availability(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    availability_filter: str,
+    expected_availability: bool,
+) -> None:
+    service_id = add_service_record(session_factory, "Availability filter")
+    checked_at = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    add_service_check(session_factory, service_id, checked_at, is_available=True)
+    unavailable_id = add_service_check(
+        session_factory,
+        service_id,
+        checked_at,
+        is_available=False,
+    )
+
+    response = client.get(
+        f"/services/{service_id}/checks",
+        params={"is_available": availability_filter},
+    )
+
+    assert response.status_code == 200
+    checks = response.json()
+    assert all(check["is_available"] is expected_availability for check in checks)
+    if expected_availability:
+        assert len(checks) == 1
+    else:
+        assert [check["id"] for check in checks] == [unavailable_id]
+
+
+def test_service_check_history_date_range_includes_start_and_excludes_end(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "Date boundaries")
+    start = datetime(2026, 1, 1, 11, tzinfo=timezone.utc)
+    end = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    before_start_id = add_service_check(session_factory, service_id, start - timedelta(hours=1))
+    start_id = add_service_check(session_factory, service_id, start)
+    add_service_check(session_factory, service_id, end)
+
+    response = client.get(
+        f"/services/{service_id}/checks",
+        params={"start_date": start.isoformat(), "end_date": end.isoformat()},
+    )
+
+    assert response.status_code == 200
+    assert [check["id"] for check in response.json()] == [start_id]
+    assert before_start_id not in [check["id"] for check in response.json()]
+
+
+def test_service_check_history_combines_date_and_availability_filters(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "Combined filters")
+    start = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    inside_available_id = add_service_check(session_factory, service_id, start)
+    inside_unavailable_id = add_service_check(
+        session_factory,
+        service_id,
+        start + timedelta(hours=1),
+        is_available=False,
+    )
+    add_service_check(
+        session_factory,
+        service_id,
+        start + timedelta(hours=2),
+        is_available=False,
+    )
+
+    response = client.get(
+        f"/services/{service_id}/checks",
+        params={
+            "start_date": start.isoformat(),
+            "end_date": (start + timedelta(hours=2)).isoformat(),
+            "is_available": "false",
+        },
+    )
+
+    assert response.status_code == 200
+    assert [check["id"] for check in response.json()] == [inside_unavailable_id]
+    assert inside_available_id not in [check["id"] for check in response.json()]
+
+
+def test_service_check_history_uses_default_limit_of_fifty(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "Default limit")
+    checked_at = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    ids = [
+        add_service_check(session_factory, service_id, checked_at)
+        for _ in range(51)
+    ]
+
+    response = client.get(f"/services/{service_id}/checks")
+
+    assert response.status_code == 200
+    checks = response.json()
+    assert len(checks) == 50
+    assert [check["id"] for check in checks] == list(reversed(ids[1:]))
+
+
+def test_service_check_history_supports_custom_limit_offset_and_stable_order(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "Page history")
+    first_time = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    tie_time = first_time + timedelta(hours=1)
+    newest_time = first_time + timedelta(hours=2)
+    add_service_check(session_factory, service_id, first_time)
+    tied_older_id = add_service_check(session_factory, service_id, tie_time)
+    tied_newer_id = add_service_check(session_factory, service_id, tie_time)
+    add_service_check(session_factory, service_id, newest_time)
+
+    response = client.get(
+        f"/services/{service_id}/checks",
+        params={"limit": 2, "offset": 1},
+    )
+
+    assert response.status_code == 200
+    assert [check["id"] for check in response.json()] == [tied_newer_id, tied_older_id]
+
+
+def test_service_check_history_accepts_maximum_limit(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "Maximum limit")
+
+    response = client.get(f"/services/{service_id}/checks", params={"limit": 100})
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"start_date": "not-a-datetime"},
+        {"start_date": "2026-01-01T10:00:00"},
+        {"end_date": "2026-01-01T10:00:00"},
+    ],
+)
+def test_service_check_history_rejects_invalid_or_naive_dates(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    params: dict[str, str],
+) -> None:
+    service_id = add_service_record(session_factory, "Invalid dates")
+
+    response = client.get(f"/services/{service_id}/checks", params=params)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("same_or_reversed", ["same", "reversed"])
+def test_service_check_history_rejects_invalid_date_ranges(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    same_or_reversed: str,
+) -> None:
+    service_id = add_service_record(session_factory, "Invalid range")
+    start = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    end = start if same_or_reversed == "same" else start - timedelta(minutes=1)
+
+    response = client.get(
+        f"/services/{service_id}/checks",
+        params={"start_date": start.isoformat(), "end_date": end.isoformat()},
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("limit", [0, 101])
+def test_service_check_history_rejects_limit_outside_allowed_range(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    limit: int,
+) -> None:
+    service_id = add_service_record(session_factory, "Invalid limit")
+
+    response = client.get(f"/services/{service_id}/checks", params={"limit": limit})
+
+    assert response.status_code == 422
+
+
+def test_service_check_history_rejects_negative_offset(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service_record(session_factory, "Invalid offset")
+
+    response = client.get(f"/services/{service_id}/checks", params={"offset": -1})
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("service_id", [999])
+def test_service_check_history_returns_404_for_nonexistent_service(
+    client: TestClient,
+    service_id: int,
+) -> None:
+    response = client.get(f"/services/{service_id}/checks")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Service not found"}
+
+
+def test_service_check_history_returns_404_for_service_owned_by_another_user(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    other_service_id = add_service_record(
+        session_factory,
+        "Other owner's service",
+        user_id=2,
+    )
+    add_service_check(
+        session_factory,
+        other_service_id,
+        datetime(2026, 1, 1, 10, tzinfo=timezone.utc),
+    )
+
+    response = client.get(f"/services/{other_service_id}/checks")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Service not found"}
+
+
+def test_service_check_history_excludes_checks_for_other_services_and_owners(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    owned_service_id = add_service_record(session_factory, "Owned service")
+    other_owned_service_id = add_service_record(session_factory, "Another owned service")
+    foreign_service_id = add_service_record(
+        session_factory,
+        "Foreign service",
+        user_id=2,
+    )
+    checked_at = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    owned_check_id = add_service_check(session_factory, owned_service_id, checked_at)
+    add_service_check(session_factory, other_owned_service_id, checked_at)
+    add_service_check(session_factory, foreign_service_id, checked_at)
+
+    response = client.get(f"/services/{owned_service_id}/checks")
+
+    assert response.status_code == 200
+    assert [check["id"] for check in response.json()] == [owned_check_id]
 
 
 def test_create_service_persists_service_for_development_owner(client: TestClient) -> None:

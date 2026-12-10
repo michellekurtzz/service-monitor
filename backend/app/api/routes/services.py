@@ -3,13 +3,15 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import AwareDatetime
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.database.session import get_db
 from app.models import Service, User
-from app.schemas import ServiceCreate, ServiceRead, ServiceUpdate
+from app.schemas import ServiceCheckRead, ServiceCreate, ServiceRead, ServiceUpdate
+from app.services.service_check_service import list_service_checks
 from app.services.service_service import (
     create_service as create_service_record,
     delete_service as delete_service_record,
@@ -104,6 +106,49 @@ def read_service(
     if service is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
     return service
+
+
+@router.get("/{service_id}/checks", response_model=list[ServiceCheckRead])
+def read_service_checks(
+    service_id: int,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+    start_date: Annotated[AwareDatetime | None, Query()] = None,
+    end_date: Annotated[AwareDatetime | None, Query()] = None,
+    is_available: Annotated[bool | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[ServiceCheckRead]:
+    """Return recent checks for one service belonging to the development owner."""
+
+    if start_date is not None and end_date is not None and start_date >= end_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="start_date must be earlier than end_date",
+        )
+
+    try:
+        service = get_service(db, service_id, owner_id)
+        if service is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+        return list_service_checks(
+            db,
+            service_id,
+            owner_id,
+            start_date=start_date,
+            end_date=end_date,
+            is_available=is_available,
+            limit=limit,
+            offset=offset,
+        )
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to retrieve service checks",
+        ) from None
 
 
 @router.patch("/{service_id}", response_model=ServiceRead)

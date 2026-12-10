@@ -1,5 +1,6 @@
 """Pydantic schemas for API requests and responses."""
 
+from .service_check import ServiceCheckRead
 from .service import ServiceCreate, ServiceRead, ServiceUpdate
 
-__all__ = ["ServiceCreate", "ServiceUpdate", "ServiceRead"]
+__all__ = ["ServiceCreate", "ServiceUpdate", "ServiceRead", "ServiceCheckRead"]
