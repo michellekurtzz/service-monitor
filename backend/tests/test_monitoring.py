@@ -2,6 +2,7 @@
 
 import logging
 import os
+import socket
 from collections.abc import Callable, Generator
 from unittest.mock import patch
 
@@ -22,7 +23,31 @@ with patch.dict(
 ):
     from app.database.base import Base
     from app.models import Service, ServiceCheck, User
+    from app.services import monitoring_service
     from app.services.monitoring_service import run_monitoring_sweep
+
+
+@pytest.fixture(autouse=True)
+def use_synthetic_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve test hostnames to a synthetic public address without networking."""
+
+    def resolve_public_address(
+        hostname: str,
+        port: int | str | None,
+        *,
+        type: int,
+    ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
+        return [
+            (
+                socket.AF_INET,
+                type,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", 443 if port is None else port),
+            )
+        ]
+
+    monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_public_address)
 
 
 @pytest.fixture
@@ -373,6 +398,186 @@ def test_empty_active_service_list_skips_requests_and_persistence(
     assert len(sessions) == 1
     assert sessions[0].close_calls == 1
     assert read_checks(session_factory) == []
+
+
+def test_non_public_destination_is_rejected_before_http_request(
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service(
+        session_factory,
+        "Loopback",
+        "http://127.0.0.1:8080/health",
+    )
+    requested_urls: list[str] = []
+
+    result = run_monitoring_sweep(
+        session_factory,
+        transport=transport_for(
+            lambda request: (
+                requested_urls.append(str(request.url))
+                or httpx2.Response(200, request=request)
+            ),
+        ),
+    )
+
+    [check] = read_checks(session_factory)
+    assert result.attempted == result.persisted == 1
+    assert result.unavailable == 1
+    assert requested_urls == []
+    assert check.service_id == service_id
+    assert check.is_available is False
+    assert check.status_code is None
+    assert check.error_message == "Monitoring destination is not public"
+
+
+def test_legacy_url_credentials_are_rejected_without_request_or_leaking_values(
+    session_factory: sessionmaker[Session],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service_id = add_service(
+        session_factory,
+        "Legacy credentials",
+        "https://legacy-user-marker:legacy-password-marker@example.test/health",
+    )
+    requested_urls: list[str] = []
+
+    with caplog.at_level(logging.WARNING, logger="app.services.monitoring_service"):
+        result = run_monitoring_sweep(
+            session_factory,
+            transport=transport_for(
+                lambda request: (
+                    requested_urls.append(str(request.url))
+                    or httpx2.Response(200, request=request)
+                ),
+            ),
+        )
+
+    [check] = read_checks(session_factory)
+    assert result.attempted == result.persisted == 1
+    assert result.available == 0
+    assert result.unavailable == 1
+    assert requested_urls == []
+    assert check.service_id == service_id
+    assert check.is_available is False
+    assert check.status_code is None
+    assert check.error_message == "Monitoring destination is not public"
+    assert "legacy-user-marker" not in check.error_message
+    assert "legacy-password-marker" not in check.error_message
+    assert "legacy-user-marker" not in caplog.text
+    assert "legacy-password-marker" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "::1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "fe80::1",
+        "0.0.0.0",
+        "ff02::1",
+        "240.0.0.1",
+        "192.0.2.1",
+    ],
+)
+def test_non_global_ip_addresses_are_rejected(address: str) -> None:
+    url_host = f"[{address}]" if ":" in address else address
+    assert not monitoring_service._is_public_destination(f"http://{url_host}/")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://8.8.8.8/health",
+        "https://[2606:4700:4700::1111]/health",
+        "http://public.example.test/health",
+        "https://public.example.test/health",
+    ],
+)
+def test_public_ip_and_http_urls_are_allowed(url: str) -> None:
+    assert monitoring_service._is_public_destination(url)
+
+
+def test_hostname_is_rejected_if_dns_returns_any_non_global_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def resolve_mixed_addresses(
+        hostname: str,
+        port: int | str | None,
+        *,
+        type: int,
+    ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
+        return [
+            (socket.AF_INET, type, socket.IPPROTO_TCP, "", ("8.8.8.8", 443)),
+            (socket.AF_INET, type, socket.IPPROTO_TCP, "", ("10.0.0.8", 443)),
+        ]
+
+    monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_mixed_addresses)
+
+    assert not monitoring_service._is_public_destination("https://mixed.example.test/")
+
+
+def test_sweep_rejects_hostname_with_mixed_public_and_private_dns_results(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service_id = add_service(session_factory, "Mixed DNS", "https://mixed.example.test/")
+    requested_urls: list[str] = []
+
+    def resolve_mixed_addresses(
+        hostname: str,
+        port: int | str | None,
+        *,
+        type: int,
+    ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
+        return [
+            (socket.AF_INET, type, socket.IPPROTO_TCP, "", ("8.8.8.8", 443)),
+            (socket.AF_INET, type, socket.IPPROTO_TCP, "", ("10.0.0.8", 443)),
+        ]
+
+    monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_mixed_addresses)
+
+    result = run_monitoring_sweep(
+        session_factory,
+        transport=transport_for(
+            lambda request: (
+                requested_urls.append(str(request.url))
+                or httpx2.Response(200, request=request)
+            ),
+        ),
+    )
+
+    [check] = read_checks(session_factory)
+    assert result.attempted == result.persisted == 1
+    assert result.available == 0
+    assert result.unavailable == 1
+    assert requested_urls == []
+    assert check.service_id == service_id
+    assert check.is_available is False
+    assert check.error_message == "Monitoring destination is not public"
+
+
+@pytest.mark.parametrize("failure", ["empty", "dns_error"])
+def test_hostname_is_rejected_when_dns_fails_or_returns_no_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    def resolve_no_addresses(
+        hostname: str,
+        port: int | str | None,
+        *,
+        type: int,
+    ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
+        if failure == "dns_error":
+            raise socket.gaierror("synthetic resolver failure")
+        return []
+
+    monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_no_addresses)
+
+    assert not monitoring_service._is_public_destination("https://empty.example.test/")
 
 
 def test_redirect_is_not_followed_and_3xx_is_available(

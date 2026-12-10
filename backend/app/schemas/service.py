@@ -2,13 +2,56 @@
 
 from datetime import datetime
 from typing import Annotated
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import (
+    AfterValidator,
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    StringConstraints,
+    field_serializer,
+    field_validator,
+)
 
 ServiceName = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=150),
 ]
+
+
+def _reject_url_credentials(value: AnyHttpUrl) -> AnyHttpUrl:
+    """Reject URLs that embed an authentication username or password."""
+
+    if value.username is not None or value.password is not None:
+        raise ValueError("URL credentials are not allowed")
+    return value
+
+
+ServiceUrl = Annotated[AnyHttpUrl, AfterValidator(_reject_url_credentials)]
+
+
+def _sanitize_legacy_url(value: str) -> str:
+    """Remove URL userinfo before a stored service URL is serialized."""
+
+    try:
+        parsed_url = urlsplit(value)
+    except ValueError:
+        return ""
+
+    if "@" not in parsed_url.netloc:
+        return value
+
+    safe_netloc = parsed_url.netloc.rsplit("@", maxsplit=1)[-1]
+    return urlunsplit(
+        (
+            parsed_url.scheme,
+            safe_netloc,
+            parsed_url.path,
+            parsed_url.query,
+            parsed_url.fragment,
+        )
+    )
 
 
 class ServiceCreate(BaseModel):
@@ -17,7 +60,7 @@ class ServiceCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: ServiceName
-    url: AnyHttpUrl
+    url: ServiceUrl
     description: str | None = None
     is_active: bool = True
 
@@ -28,7 +71,7 @@ class ServiceUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: ServiceName | None = None
-    url: AnyHttpUrl | None = None
+    url: ServiceUrl | None = None
     description: str | None = None
     is_active: bool | None = None
 
@@ -54,3 +97,9 @@ class ServiceRead(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+    @field_serializer("url")
+    def sanitize_legacy_url(self, value: str) -> str:
+        """Hide embedded URL credentials in serialized API responses."""
+
+        return _sanitize_legacy_url(value)

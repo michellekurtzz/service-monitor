@@ -108,6 +108,112 @@ def test_create_service_rejects_invalid_url(client: TestClient) -> None:
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://credential-user-marker@example.com",
+        "https://credential-user-marker:credential-password-marker@example.com",
+        "https://:credential-password-marker@example.com",
+    ],
+)
+def test_create_service_rejects_url_credentials_without_echoing_them(
+    client: TestClient,
+    url: str,
+) -> None:
+    response = client.post("/services", json=create_payload(url=url))
+
+    assert response.status_code == 422
+    assert "credential-user-marker" not in response.text
+    assert "credential-password-marker" not in response.text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://credential-user-marker@example.com",
+        "https://credential-user-marker:credential-password-marker@example.com",
+        "https://:credential-password-marker@example.com",
+    ],
+)
+def test_patch_service_rejects_url_credentials_without_echoing_them(
+    client: TestClient,
+    url: str,
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+
+    response = client.patch(f"/services/{created['id']}", json={"url": url})
+
+    assert response.status_code == 422
+    assert "credential-user-marker" not in response.text
+    assert "credential-password-marker" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("legacy_url", "expected_url", "username", "password"),
+    [
+        (
+            "https://legacy-user-marker:legacy-password-marker@example.test:8443/health?region=west#status",
+            "https://example.test:8443/health?region=west#status",
+            "legacy-user-marker",
+            "legacy-password-marker",
+        ),
+        (
+            "https://ipv6-user-marker:ipv6-password-marker@[2001:db8::5]:9443/health?region=west#status",
+            "https://[2001:db8::5]:9443/health?region=west#status",
+            "ipv6-user-marker",
+            "ipv6-password-marker",
+        ),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ["list", "detail"])
+def test_service_responses_sanitize_legacy_url_credentials(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    legacy_url: str,
+    expected_url: str,
+    username: str,
+    password: str,
+    endpoint: str,
+) -> None:
+    with session_factory() as db:
+        legacy_service = Service(
+            user_id=1,
+            name="Legacy service",
+            url=legacy_url,
+        )
+        db.add(legacy_service)
+        db.commit()
+        service_id = legacy_service.id
+
+    response = (
+        client.get("/services")
+        if endpoint == "list"
+        else client.get(f"/services/{service_id}")
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    service_data = body[0] if endpoint == "list" else body
+    assert service_data["id"] == service_id
+    assert service_data["url"] == expected_url
+    assert set(service_data) == {
+        "id",
+        "name",
+        "url",
+        "description",
+        "is_active",
+        "created_at",
+        "updated_at",
+    }
+    assert username not in response.text
+    assert password not in response.text
+
+    with session_factory() as db:
+        stored_service = db.get(Service, service_id)
+        assert stored_service is not None
+        assert stored_service.url == legacy_url
+
+
 def test_create_service_rejects_client_supplied_owner_id(client: TestClient) -> None:
     response = client.post("/services", json=create_payload(user_id=2))
 

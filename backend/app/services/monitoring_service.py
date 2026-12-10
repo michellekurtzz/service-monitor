@@ -1,10 +1,13 @@
 """Run one monitoring sweep and persist a result for each active service."""
 
+import ipaddress
 import logging
+import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 from time import monotonic
+from urllib.parse import urlsplit
 
 from httpx2 import (
     BaseTransport,
@@ -158,6 +161,13 @@ def _check_url(
 ) -> _CheckOutcome:
     """Send one GET request and translate its outcome into stored check fields."""
 
+    if not _is_public_destination(url):
+        logger.warning(
+            "Monitoring destination rejected: service_id=%s reason=not_public",
+            service_id,
+        )
+        return _request_failure(monotonic(), "Monitoring destination is not public")
+
     started_at = monotonic()
     try:
         with client.stream(
@@ -192,6 +202,47 @@ def _check_url(
         response_time_ms=response_time_ms,
         error_message=error_message,
     )
+
+
+def _is_public_destination(url: str) -> bool:
+    """Allow HTTP(S) only when every resolved destination address is global.
+
+    This is an initial SSRF check; the HTTP client's later DNS lookup is not
+    pinned to these results, so DNS rebinding is not fully prevented.
+    """
+
+    try:
+        parsed_url = urlsplit(url)
+        if parsed_url.scheme.lower() not in {"http", "https"}:
+            return False
+        if parsed_url.username is not None or parsed_url.password is not None:
+            return False
+        hostname = parsed_url.hostname
+        if not hostname:
+            return False
+
+        try:
+            addresses = [ipaddress.ip_address(hostname)]
+        except ValueError:
+            records = socket.getaddrinfo(
+                hostname,
+                parsed_url.port,
+                type=socket.SOCK_STREAM,
+            )
+            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+
+        return bool(addresses) and all(
+            address.is_global
+            and not address.is_loopback
+            and not address.is_private
+            and not address.is_link_local
+            and not address.is_unspecified
+            and not address.is_multicast
+            and not address.is_reserved
+            for address in addresses
+        )
+    except (OSError, TypeError, ValueError, IndexError):
+        return False
 
 
 def _request_failure(started_at: float, message: str) -> _CheckOutcome:

@@ -130,9 +130,17 @@ Test this request through the [Swagger UI](http://127.0.0.1:8000/docs).
 
 ## How monitoring works
 
-The FastAPI lifespan starts one process-local APScheduler instance when the application starts and waits for its synchronous monitoring job to finish during shutdown. The first sweep runs after the configured interval; later sweeps run at that interval. Each sweep sends HTTP GET requests to services whose `is_active` value is `true`, one at a time, and attempts to persist a separate `service_checks` row for each result. Persistence failures are logged and do not prevent subsequent service checks from continuing. The recorded response time measures the request through receipt of the response headers; the response body is not downloaded. The check history is in PostgreSQL but is not currently exposed through the API.
+The FastAPI lifespan starts one process-local APScheduler instance when the application starts and waits for its synchronous monitoring job to finish during shutdown. The first sweep runs after the configured interval, and subsequent sweeps run at the same interval.
 
-See the environment-variable table for the monitoring interval and request-timeout defaults. The scheduler prevents overlapping instances of this job within this one application process. Multiple application processes are not coordinated and are not supported by this project.
+Each sweep sends HTTP GET requests to active services (`is_active = true`), one at a time. The system attempts to persist a separate row in `service_checks` for each result. Persistence failures are logged and do not prevent subsequent service checks from continuing.
+
+New URLs containing embedded usernames or passwords are rejected. Legacy credential-bearing URLs are sanitized in API responses and rejected by the monitor. Existing database values are not automatically rewritten.
+
+Before sending a request, the monitor checks literal IP addresses directly and resolves hostnames. It rejects destinations if any resulting IPv4 or IPv6 address is not globally routable. This is an initial SSRF safeguard: DNS results are not pinned to the HTTP connection, so DNS rebinding is still possible. DNS resolution is synchronous and is not covered by the HTTP request timeout.
+
+The recorded response time measures the time until the response headers are received. The response body is not downloaded. Monitoring history is stored in PostgreSQL but is not currently exposed through the API.
+
+See the environment-variable table for the monitoring interval and request-timeout defaults. Overlapping monitoring runs are skipped within this application process. Multiple application processes are not coordinated and are not supported by this project.
 
 ## Run the tests
 
