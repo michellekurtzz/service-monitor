@@ -11,7 +11,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -24,10 +24,11 @@ with patch.dict(
         "POSTGRES_PASSWORD": "test-only-placeholder",
     },
 ):
+    from app.api.routes import services as services_routes
     from app.api.routes.services import get_development_owner_id
     from app.database.base import Base
     from app.database.session import get_db
-    from app.models import Service, ServiceCheck, User
+    from app.models import Incident, Service, ServiceCheck, User
     from app.services import monitoring_service
 
 
@@ -181,6 +182,32 @@ def add_service_check(
         db.add(check)
         db.commit()
         return check.id
+
+
+def add_incident_record(
+    session_factory: sessionmaker[Session],
+    service_id: int,
+    opened_at: datetime,
+    *,
+    status: str = "open",
+    resolved_at: datetime | None = None,
+    title: str = "Service unavailable",
+    description: str | None = "Opened after an unavailable check.",
+) -> int:
+    """Persist an incident with controlled lifecycle timestamps."""
+
+    with session_factory() as db:
+        incident = Incident(
+            service_id=service_id,
+            title=title,
+            description=description,
+            status=status,
+            opened_at=opened_at,
+            resolved_at=resolved_at,
+        )
+        db.add(incident)
+        db.commit()
+        return incident.id
 
 
 def test_service_check_history_returns_newest_first_with_expected_fields(
@@ -511,6 +538,51 @@ def test_manual_check_endpoint_persists_result_and_adds_it_to_history(
     )
     created = client.post("/services", json=create_payload()).json()
 
+    post_commit_database_operations: list[str] = []
+    refreshes_before_commit: list[str] = []
+    completed_commits: list[bool] = []
+
+    class ObserveTransactionSession(Session):
+        def _check_commit_state(self, operation: str) -> None:
+            if getattr(self, "commit_completed", False):
+                post_commit_database_operations.append(operation)
+                raise AssertionError(f"{operation} ran after commit")
+
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            self._check_commit_state("execute")
+            return super().execute(*args, **kwargs)
+
+        def flush(self, *args: Any, **kwargs: Any) -> None:
+            self._check_commit_state("flush")
+            super().flush(*args, **kwargs)
+
+        def refresh(
+            self,
+            instance: Any,
+            attribute_names: Any = None,
+            with_for_update: Any = None,
+        ) -> None:
+            self._check_commit_state("refresh")
+            refreshes_before_commit.append(type(instance).__name__)
+            super().refresh(
+                instance,
+                attribute_names=attribute_names,
+                with_for_update=with_for_update,
+            )
+
+        def commit(self) -> None:
+            super().commit()
+            self.commit_completed = True
+            completed_commits.append(True)
+
+    expiring_factory = sessionmaker(
+        bind=session_factory.kw["bind"],
+        class_=ObserveTransactionSession,
+        autoflush=False,
+        expire_on_commit=True,
+    )
+    monkeypatch.setattr(monitoring_service, "SessionLocal", expiring_factory)
+
     response = client.post(f"/services/{created['id']}/checks")
 
     assert response.status_code == 201
@@ -532,6 +604,9 @@ def test_manual_check_endpoint_persists_result_and_adds_it_to_history(
     )
     assert check["response_time_ms"] >= 0
     assert requested_urls == [created["url"]]
+    assert refreshes_before_commit == ["ServiceCheck"]
+    assert completed_commits == [True]
+    assert post_commit_database_operations == []
 
     history = client.get(f"/services/{created['id']}/checks")
     assert history.status_code == 200
@@ -557,6 +632,57 @@ def test_manual_check_is_allowed_for_inactive_service_without_activating_it(
     assert service_after_check.status_code == 200
     assert service_after_check.json()["is_active"] is False
     assert requested_urls == [created["url"]]
+
+
+def test_manual_checks_update_incident_lifecycle_for_inactive_service(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outage_urls = mock_manual_monitoring(
+        monkeypatch,
+        session_factory,
+        status_code=503,
+    )
+    created = client.post(
+        "/services",
+        json=create_payload(name="Inactive incident service", is_active=False),
+    ).json()
+
+    outage_response = client.post(f"/services/{created['id']}/checks")
+    assert outage_response.status_code == 201
+    assert outage_response.json()["is_available"] is False
+
+    with session_factory() as db:
+        open_incident = db.scalar(
+            select(Incident).where(
+                Incident.service_id == created["id"],
+                Incident.status == "open",
+            )
+        )
+        assert open_incident is not None
+        incident_id = open_incident.id
+
+    recovery_urls = mock_manual_monitoring(
+        monkeypatch,
+        session_factory,
+        status_code=200,
+    )
+    recovery_response = client.post(f"/services/{created['id']}/checks")
+    service_after_checks = client.get(f"/services/{created['id']}")
+
+    assert recovery_response.status_code == 201
+    assert recovery_response.json()["is_available"] is True
+    assert service_after_checks.status_code == 200
+    assert service_after_checks.json()["is_active"] is False
+    assert outage_urls == [created["url"]]
+    assert recovery_urls == [created["url"]]
+
+    with session_factory() as db:
+        incident = db.get(Incident, incident_id)
+        assert incident is not None
+        assert incident.status == "resolved"
+        assert incident.resolved_at is not None
 
 
 @pytest.mark.parametrize("service_kind", ["missing", "other_owner"])
@@ -588,11 +714,15 @@ def test_manual_check_returns_generic_error_when_persistence_fails(
     session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mock_manual_monitoring(monkeypatch, session_factory)
+    mock_manual_monitoring(monkeypatch, session_factory, status_code=503)
     created = client.post("/services", json=create_payload()).json()
+    commit_saw_pending_incident: list[bool] = []
 
     class FailCommitSession(Session):
         def commit(self) -> None:
+            commit_saw_pending_incident.append(
+                any(isinstance(instance, Incident) for instance in self.new)
+            )
             raise SQLAlchemyError("private database detail")
 
     failing_factory = sessionmaker(
@@ -608,6 +738,357 @@ def test_manual_check_returns_generic_error_when_persistence_fails(
     assert response.status_code == 500
     assert response.json() == {"detail": "Unable to create service check"}
     assert "private database detail" not in response.text
+    assert commit_saw_pending_incident == [True]
+    with session_factory() as db:
+        assert db.scalars(select(ServiceCheck)).all() == []
+        assert db.scalars(select(Incident)).all() == []
+
+
+def test_manual_check_refresh_failure_rolls_back_check_and_incident(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_manual_monitoring(monkeypatch, session_factory, status_code=503)
+    created = client.post("/services", json=create_payload()).json()
+    refresh_saw_pending_incident: list[bool] = []
+
+    class FailResponseRefreshSession(Session):
+        def refresh(
+            self,
+            instance: Any,
+            attribute_names: Any = None,
+            with_for_update: Any = None,
+        ) -> None:
+            if isinstance(instance, ServiceCheck) and attribute_names is None:
+                refresh_saw_pending_incident.append(
+                    any(isinstance(item, Incident) for item in self.new)
+                )
+                raise SQLAlchemyError("private refresh detail")
+            super().refresh(
+                instance,
+                attribute_names=attribute_names,
+                with_for_update=with_for_update,
+            )
+
+    failing_factory = sessionmaker(
+        bind=session_factory.kw["bind"],
+        class_=FailResponseRefreshSession,
+        autoflush=False,
+        expire_on_commit=True,
+    )
+    monkeypatch.setattr(monitoring_service, "SessionLocal", failing_factory)
+
+    response = client.post(f"/services/{created['id']}/checks")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Unable to create service check"}
+    assert "private refresh detail" not in response.text
+    assert refresh_saw_pending_incident == [True]
+    with session_factory() as db:
+        assert db.scalars(select(ServiceCheck)).all() == []
+        assert db.scalars(select(Incident)).all() == []
+
+
+def test_manual_check_returns_generic_error_when_incident_processing_fails(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_manual_monitoring(monkeypatch, session_factory, status_code=503)
+    created = client.post("/services", json=create_payload()).json()
+    update_incident = monitoring_service.update_incident_for_check
+
+    def fail_after_incident_is_added(db: Session, check: ServiceCheck) -> None:
+        update_incident(db, check)
+        raise SQLAlchemyError("private incident processing detail")
+
+    monkeypatch.setattr(
+        monitoring_service,
+        "update_incident_for_check",
+        fail_after_incident_is_added,
+    )
+
+    response = client.post(f"/services/{created['id']}/checks")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Unable to create service check"}
+    assert "private incident processing detail" not in response.text
+    with session_factory() as db:
+        assert db.scalars(select(ServiceCheck)).all() == []
+        assert db.scalars(select(Incident)).all() == []
+
+
+def test_incident_history_returns_expected_fields_and_lifecycle_timestamps(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+    service_id = created["id"]
+    opened_at = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    resolved_at = opened_at + timedelta(minutes=8)
+    open_id = add_incident_record(session_factory, service_id, opened_at)
+    resolved_id = add_incident_record(
+        session_factory,
+        service_id,
+        opened_at + timedelta(minutes=2),
+        status="resolved",
+        resolved_at=resolved_at,
+        title="Recovered service",
+        description=None,
+    )
+
+    response = client.get(f"/services/{service_id}/incidents")
+
+    assert response.status_code == 200
+    incidents = response.json()
+    assert [incident["id"] for incident in incidents] == [resolved_id, open_id]
+    expected_fields = {
+        "id",
+        "service_id",
+        "title",
+        "description",
+        "status",
+        "opened_at",
+        "resolved_at",
+    }
+    assert all(set(incident) == expected_fields for incident in incidents)
+    assert incidents[0]["status"] == "resolved"
+    assert incidents[0]["description"] is None
+    assert datetime.fromisoformat(incidents[0]["resolved_at"]) == resolved_at.replace(
+        tzinfo=None
+    )
+    assert incidents[1]["status"] == "open"
+    assert incidents[1]["resolved_at"] is None
+
+
+def test_incident_history_returns_empty_list_for_owned_service_without_incidents(
+    client: TestClient,
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+
+    response = client.get(f"/services/{created['id']}/incidents")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_incident_history_filters_by_status_and_defaults_to_both_states(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+    service_id = created["id"]
+    opened_at = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    open_id = add_incident_record(
+        session_factory,
+        service_id,
+        opened_at,
+        title="Current outage",
+    )
+    resolved_id = add_incident_record(
+        session_factory,
+        service_id,
+        opened_at + timedelta(minutes=1),
+        status="resolved",
+        resolved_at=opened_at + timedelta(minutes=4),
+        title="Past outage",
+    )
+
+    all_response = client.get(f"/services/{service_id}/incidents")
+    open_response = client.get(f"/services/{service_id}/incidents?status=open")
+    resolved_response = client.get(f"/services/{service_id}/incidents?status=resolved")
+
+    assert all_response.status_code == 200
+    assert [incident["id"] for incident in all_response.json()] == [resolved_id, open_id]
+    assert open_response.status_code == 200
+    assert [incident["id"] for incident in open_response.json()] == [open_id]
+    assert resolved_response.status_code == 200
+    assert [incident["id"] for incident in resolved_response.json()] == [resolved_id]
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["status=closed", "limit=0", "limit=101", "offset=-1"],
+)
+def test_incident_history_rejects_invalid_query_values(
+    client: TestClient,
+    query: str,
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+
+    response = client.get(f"/services/{created['id']}/incidents?{query}")
+
+    assert response.status_code == 422
+
+
+def test_incident_history_uses_default_limit_pagination_and_stable_ordering(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+    service_id = created["id"]
+    base_time = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    records = [
+        Incident(
+            service_id=service_id,
+            title=f"Resolved incident {index}",
+            description=None,
+            status="resolved",
+            opened_at=base_time + timedelta(minutes=index),
+            resolved_at=base_time + timedelta(minutes=index + 1),
+        )
+        for index in range(50)
+    ]
+    tied_opened_at = base_time + timedelta(hours=1)
+    records.extend(
+        Incident(
+            service_id=service_id,
+            title=f"Tied incident {index}",
+            description=None,
+            status="resolved",
+            opened_at=tied_opened_at,
+            resolved_at=tied_opened_at + timedelta(minutes=1),
+        )
+        for index in range(3)
+    )
+    with session_factory() as db:
+        db.add_all(records)
+        db.commit()
+        expected_ids = [
+            record.id
+            for record in sorted(
+                records,
+                key=lambda incident: (incident.opened_at, incident.id),
+                reverse=True,
+            )
+        ]
+
+    default_response = client.get(f"/services/{service_id}/incidents")
+    page_response = client.get(
+        f"/services/{service_id}/incidents?limit=2&offset=1"
+    )
+    maximum_page_response = client.get(
+        f"/services/{service_id}/incidents?limit=100"
+    )
+
+    assert default_response.status_code == 200
+    assert len(default_response.json()) == 50
+    assert [item["id"] for item in default_response.json()] == expected_ids[:50]
+    assert [item["id"] for item in default_response.json()[:3]] == [
+        records[52].id,
+        records[51].id,
+        records[50].id,
+    ]
+    assert page_response.status_code == 200
+    assert [item["id"] for item in page_response.json()] == expected_ids[1:3]
+    assert maximum_page_response.status_code == 200
+    assert len(maximum_page_response.json()) == 53
+
+
+def test_incident_history_enforces_ownership_and_service_isolation(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    owned_service = client.post(
+        "/services",
+        json=create_payload(name="Owned incident service"),
+    ).json()
+    other_owned_service_id = add_service_record(session_factory, "Second owned service")
+    foreign_service_id = add_service_record(
+        session_factory,
+        "Foreign incident service",
+        user_id=2,
+    )
+    opened_at = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    owned_incident_id = add_incident_record(
+        session_factory,
+        owned_service["id"],
+        opened_at,
+        title="Owned incident",
+    )
+    add_incident_record(
+        session_factory,
+        other_owned_service_id,
+        opened_at,
+        title="Other service incident",
+    )
+    add_incident_record(
+        session_factory,
+        foreign_service_id,
+        opened_at,
+        title="Private foreign incident",
+    )
+
+    owned_response = client.get(f"/services/{owned_service['id']}/incidents")
+    client_owner_override_response = client.get(
+        f"/services/{owned_service['id']}/incidents?owner_id=2"
+    )
+    missing_response = client.get("/services/999/incidents")
+    foreign_response = client.get(f"/services/{foreign_service_id}/incidents")
+
+    assert owned_response.status_code == 200
+    assert [item["id"] for item in owned_response.json()] == [owned_incident_id]
+    assert client_owner_override_response.status_code == 200
+    assert [item["id"] for item in client_owner_override_response.json()] == [
+        owned_incident_id
+    ]
+    assert "Private foreign incident" not in owned_response.text
+    assert missing_response.status_code == foreign_response.status_code == 404
+    assert missing_response.json() == foreign_response.json() == {
+        "detail": "Service not found"
+    }
+    assert "Private foreign incident" not in foreign_response.text
+
+
+def test_incident_history_query_failure_returns_generic_server_error(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = client.post("/services", json=create_payload()).json()
+
+    def fail_query(*args: Any, **kwargs: Any) -> list[Incident]:
+        raise SQLAlchemyError("private incident query detail")
+
+    monkeypatch.setattr(services_routes, "list_incidents", fail_query)
+
+    response = client.get(f"/services/{created['id']}/incidents")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Unable to retrieve service incidents"}
+    assert "private incident query detail" not in response.text
+
+
+def test_incident_history_includes_automatic_and_manual_check_incidents(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_manual_monitoring(monkeypatch, session_factory, status_code=503)
+    active_service = client.post(
+        "/services",
+        json=create_payload(name="Automatic incident service"),
+    ).json()
+    inactive_service = client.post(
+        "/services",
+        json=create_payload(name="Manual incident service", is_active=False),
+    ).json()
+
+    sweep_result = monitoring_service.run_monitoring_sweep(session_factory)
+    manual_response = client.post(f"/services/{inactive_service['id']}/checks")
+    automatic_history = client.get(
+        f"/services/{active_service['id']}/incidents"
+    )
+    manual_history = client.get(
+        f"/services/{inactive_service['id']}/incidents"
+    )
+
+    assert sweep_result.attempted == sweep_result.persisted == 1
+    assert manual_response.status_code == 201
+    assert automatic_history.status_code == manual_history.status_code == 200
+    assert len(automatic_history.json()) == len(manual_history.json()) == 1
+    assert automatic_history.json()[0]["status"] == "open"
+    assert manual_history.json()[0]["status"] == "open"
 
 
 def test_create_service_persists_service_for_development_owner(client: TestClient) -> None:

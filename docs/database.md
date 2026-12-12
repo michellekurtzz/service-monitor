@@ -49,7 +49,7 @@ The monitoring engine uses a configured request timeout and does not follow redi
 
 ### `incidents`
 
-Stores incident records associated with services. The table and model exist, but there is no incident API or implemented workflow that creates or resolves incidents from monitoring results.
+Stores incident records associated with services. Automatic and manual service checks share the incident lifecycle: the first unavailable check opens an incident, further unavailable checks leave it open, and an available check resolves it. A later outage creates a new incident. Incident history is available for one owned service through `GET /services/{service_id}/incidents`.
 
 | Column | Type | Constraints and purpose |
 | --- | --- | --- |
@@ -60,6 +60,8 @@ Stores incident records associated with services. The table and model exist, but
 | `status` | `VARCHAR(20)` | Required; defaults to `open`, and constrained to `open` or `resolved`. |
 | `opened_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP`. |
 | `resolved_at` | `TIMESTAMPTZ` | Optional; required for resolved incidents and `NULL` for open incidents. |
+
+The check timestamp is used for `opened_at` and `resolved_at`. Incident duration is derived from those timestamps and is not stored.
 
 ## Relationships
 
@@ -81,6 +83,7 @@ erDiagram
 - `services.user_id` has the `ix_services_user_id` index.
 - `service_checks` has the descending composite index `ix_service_checks_service_checked_at` on `(service_id, checked_at)` for recent history queries.
 - `incidents` has the descending composite index `ix_incidents_service_opened_at` on `(service_id, opened_at)`.
+- `incidents` has the partial unique index `uq_incidents_one_open_per_service` on `service_id` for rows where `status = 'open'`; resolved history can contain multiple incidents per service.
 - `service_checks` constrains non-null `status_code` to 100–599 and non-null `response_time_ms` to zero or greater.
 - `incidents.status` is limited to `open` and `resolved`. `ck_incidents_resolution_consistency` requires an open incident to have no `resolved_at`, and a resolved incident to have one.
 - Service, check, and incident foreign keys use `ON DELETE CASCADE` as described above.
@@ -91,7 +94,8 @@ erDiagram
 The repository contains this linear migration chain:
 
 1. `85ffdd88661e` (`create_initial_tables`) creates `users`, `services`, `service_checks`, and `incidents`, including their initial constraints and indexes.
-2. `6a1f4cc09e27` (`add_service_is_active`) adds the non-null `services.is_active` column with a `TRUE` default. This is the current repository head.
+2. `6a1f4cc09e27` (`add_service_is_active`) adds the non-null `services.is_active` column with a `TRUE` default.
+3. `a32f9c7d1e84` (`add_unique_open_incident_per_service`) adds the partial unique index that allows at most one open incident per service. This is the current repository head.
 
 Apply all repository migrations from the project root with:
 
@@ -111,6 +115,6 @@ To inspect which revision a particular configured database has applied:
 
 Authentication is not implemented. The service API scopes operations to the one existing user selected by the server-side `SERVICE_MONITOR_DEV_USER_ID` setting; clients cannot choose the owner. There is no registration endpoint or seed script, so the development-owner row must be provisioned through trusted local database setup before its ID is configured. The API returns `503` if the setting is missing or the row does not exist. This is a local development arrangement, not per-user authentication.
 
-The service-check history and manual-check endpoints are scoped to services belonging to that configured owner. They do not expose checks for services owned by another user. Manual checks run immediately and return `201` when the result is persisted. A destination HTTP error, timeout, connection failure, or rejected SSRF destination is recorded as an unavailable check; it does not by itself cause an API error. A failure to persist the result is an internal API error.
+The service-check history, manual-check, and incident-history endpoints are scoped to services belonging to that configured owner. They do not expose records for services owned by another user. Incident history optionally filters by `status` (`open` or `resolved`), defaults to 50 records, accepts page sizes from 1 to 100, and supports a nonnegative offset. Invalid filter or pagination values return `422`. Results are ordered by `opened_at DESC, id DESC`, with no total-count query. Manual checks run immediately and return `201` when the result is persisted. A destination HTTP error, timeout, connection failure, or rejected SSRF destination is recorded as an unavailable check; it does not by itself cause an API error. A failure to persist the result is an internal API error.
 
 The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects only rows where `services.is_active` is true, checks them, and attempts to persist a `service_checks` row for each result. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.

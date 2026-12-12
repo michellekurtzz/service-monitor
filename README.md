@@ -10,6 +10,7 @@ Service Monitor is an academic project developed to practice backend development
 - Immediate manual checks for owned services, including inactive services, without changing their automatic monitoring setting.
 - Periodic execution of the monitoring sweep using a process-local APScheduler job.
 - Monitoring results stored in PostgreSQL when persistence succeeds. Each result is persisted separately when possible; persistence failures are logged and do not stop later checks.
+- Incident lifecycle shared by automatic and manual checks, with paginated history for an owned service.
 - SQLAlchemy models and Alembic migrations for users, services, service checks, and incidents.
 - Automated tests for the API, monitoring engine, and scheduler, written with Pytest.
 
@@ -18,7 +19,6 @@ HTTP responses with status codes from 200 through 399 count as available. Other 
 ## Future improvements
 
 - User registration, login, password hashing, authentication, and per-user authorization are not implemented. The API is unauthenticated and uses one configured development owner. Expose it only in a trusted local development environment.
-- The incident table exists, but incident creation, resolution, and API workflows are not implemented. Failed checks do not currently create incidents.
 - The frontend directories are scaffolding; a React application and dashboard are not implemented.
 - Notifications, reporting, multi-process scheduling, and production deployment are outside the current scope.
 
@@ -112,6 +112,7 @@ The interactive Swagger UI is available at <http://127.0.0.1:8000/docs>. The API
 | `GET` | `/services/{service_id}` | Retrieve one of that owner's services. |
 | `POST` | `/services/{service_id}/checks` | Immediately check one of that owner's services and store the result. |
 | `GET` | `/services/{service_id}/checks` | Retrieve paginated monitoring history for one of that owner's services. |
+| `GET` | `/services/{service_id}/incidents` | Retrieve paginated incident history for one of that owner's services. |
 | `PATCH` | `/services/{service_id}` | Update one of that owner's services. |
 | `DELETE` | `/services/{service_id}` | Delete a service and its related check and incident records. |
 
@@ -162,6 +163,36 @@ When both dates are provided, `start_date` must be earlier than `end_date`. The 
 ]
 ```
 
+### Incident history
+
+`GET /services/{service_id}/incidents` returns incidents for a service owned by the configured development owner. A missing or unowned service returns `404`; a service without incidents returns `200` with `[]`. The response is a list without a total-count field, ordered by `opened_at` descending and then `id` descending.
+
+| Query parameter | Purpose and default |
+| --- | --- |
+| `status` | Optional filter; accepts `open` or `resolved`. Omitted status includes both. |
+| `limit` | Page size; defaults to 50 and accepts values from 1 to 100. |
+| `offset` | Number of records to skip; defaults to 0 and must be nonnegative. |
+
+Invalid status, limit, or offset values return `422`.
+
+An open incident has `resolved_at: null`. Its `opened_at` comes from the unavailable check that opened it. A successful check resolves it using that check's timestamp. A later outage opens a separate incident. Automatic and manual checks share this lifecycle. Incident duration can be derived from `opened_at` and `resolved_at`; duration is not stored.
+
+The response exposes only incident ID, service ID, title, description, status, and lifecycle timestamps. For an open incident, `resolved_at` is `null`:
+
+```json
+[
+  {
+    "id": 8,
+    "service_id": 12,
+    "title": "Service unavailable",
+    "description": "Opened after an unavailable service check.",
+    "status": "open",
+    "opened_at": "2026-01-01T12:00:00Z",
+    "resolved_at": null
+  }
+]
+```
+
 ## How monitoring works
 
 The FastAPI lifespan starts one process-local APScheduler instance when the application starts and waits for its synchronous monitoring job to finish during shutdown. The first sweep runs after the configured interval, and subsequent sweeps run at the same interval.
@@ -172,7 +203,7 @@ New URLs containing embedded usernames or passwords are rejected. Legacy credent
 
 Before sending a request, the monitor checks literal IP addresses directly and resolves hostnames. It rejects destinations if any resulting IPv4 or IPv6 address is not globally routable. This is an initial SSRF safeguard: DNS results are not pinned to the HTTP connection, so DNS rebinding is still possible. DNS resolution is synchronous and is not covered by the HTTP request timeout.
 
-The recorded response time measures the time until the response headers are received. The response body is not downloaded. Monitoring history is stored in PostgreSQL and can be retrieved through the service history endpoint above.
+The recorded response time measures the time until the response headers are received. The response body is not downloaded. Monitoring and incident history are stored in PostgreSQL and can be retrieved through their service history endpoints above.
 
 See the environment-variable table for the monitoring interval and request-timeout defaults. Overlapping monitoring runs are skipped within this application process. Multiple application processes are not coordinated and are not supported by this project.
 

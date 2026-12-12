@@ -67,3 +67,11 @@ Index(
     Incident.service_id,
     Incident.opened_at.desc(),
 )
+
+Index(
+    "uq_incidents_one_open_per_service",
+    Incident.service_id,
+    unique=True,
+    postgresql_where=text("status = 'open'"),
+    sqlite_where=text("status = 'open'"),
+)

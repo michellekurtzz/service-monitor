@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 from time import monotonic
+from typing import Literal, overload
 from urllib.parse import urlsplit
 
 from httpx2 import (
@@ -25,6 +26,8 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.session import SessionLocal
 from app.models import Service, ServiceCheck
+from app.schemas.service_check import ServiceCheckRead
+from app.services.incident_service import update_incident_for_check
 
 
 @dataclass(frozen=True)
@@ -129,7 +132,7 @@ def run_single_service_check(
     *,
     timeout_seconds: float | None = None,
     transport: BaseTransport | None = None,
-) -> ServiceCheck:
+) -> ServiceCheckRead:
     """Check and persist one service, whether or not automatic monitoring is active."""
 
     timeout = _validated_timeout(timeout_seconds)
@@ -140,7 +143,7 @@ def run_single_service_check(
     return _persist_check(
         factory,
         _service_check(service_id, outcome),
-        load_generated_fields=True,
+        create_response_snapshot=True,
     )
 
 
@@ -302,21 +305,56 @@ def _elapsed_milliseconds(started_at: float) -> int:
     return max(0, round((monotonic() - started_at) * 1000))
 
 
+def _lock_service_row(db: Session, service_id: int) -> None:
+    """Lock a service row while its check and incident transition are persisted."""
+
+    db.execute(
+        select(Service.id)
+        .where(Service.id == service_id)
+        .with_for_update()
+    )
+
+
+@overload
 def _persist_check(
     session_factory: SessionFactory,
     check: ServiceCheck,
     *,
-    load_generated_fields: bool = False,
-) -> ServiceCheck:
-    """Persist one result, optionally loading its generated fields before close."""
+    create_response_snapshot: Literal[True],
+) -> ServiceCheckRead: ...
+
+
+@overload
+def _persist_check(
+    session_factory: SessionFactory,
+    check: ServiceCheck,
+    *,
+    create_response_snapshot: Literal[False] = False,
+) -> ServiceCheck: ...
+
+
+def _persist_check(
+    session_factory: SessionFactory,
+    check: ServiceCheck,
+    *,
+    create_response_snapshot: bool = False,
+) -> ServiceCheck | ServiceCheckRead:
+    """Persist a check and its incident transition in one transaction."""
 
     db = session_factory()
     try:
+        _lock_service_row(db, check.service_id)
         db.add(check)
-        db.commit()
-        if load_generated_fields:
+        db.flush()
+        if check.checked_at is None:
+            db.refresh(check, attribute_names=["checked_at"])
+        update_incident_for_check(db, check)
+        response_snapshot = None
+        if create_response_snapshot:
             db.refresh(check)
-        return check
+            response_snapshot = ServiceCheckRead.model_validate(check)
+        db.commit()
+        return check if response_snapshot is None else response_snapshot
     except Exception:
         db.rollback()
         raise

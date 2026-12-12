@@ -4,12 +4,14 @@ import logging
 import os
 import socket
 from collections.abc import Callable, Generator
-from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
 
 import httpx2
 import pytest
 from sqlalchemy import create_engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -22,7 +24,7 @@ with patch.dict(
     },
 ):
     from app.database.base import Base
-    from app.models import Service, ServiceCheck, User
+    from app.models import Incident, Service, ServiceCheck, User
     from app.services import monitoring_service
     from app.services.monitoring_service import (
         run_monitoring_sweep,
@@ -111,12 +113,261 @@ def read_checks(session_factory: sessionmaker[Session]) -> list[ServiceCheck]:
         )
 
 
+def read_incidents(session_factory: sessionmaker[Session]) -> list[Incident]:
+    """Return persisted incidents ordered by ID for lifecycle assertions."""
+
+    with session_factory() as db:
+        return list(db.scalars(select(Incident).order_by(Incident.id)).all())
+
+
+def test_partial_unique_index_rejects_second_open_incident_for_service(
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service(session_factory, "One open incident")
+
+    with session_factory() as db:
+        db.add(Incident(service_id=service_id, title="First outage", status="open"))
+        db.commit()
+
+        db.add(Incident(service_id=service_id, title="Second outage", status="open"))
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        incidents = db.scalars(
+            select(Incident).where(Incident.service_id == service_id)
+        ).all()
+
+    assert len(incidents) == 1
+    assert incidents[0].status == "open"
+
+
+def test_partial_unique_index_allows_resolved_history_and_a_new_open_incident(
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service(session_factory, "Incident recovery")
+    first_opened_at = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    first_resolved_at = first_opened_at + timedelta(minutes=5)
+    second_opened_at = first_resolved_at + timedelta(minutes=10)
+    second_resolved_at = second_opened_at + timedelta(minutes=5)
+    third_opened_at = second_resolved_at + timedelta(minutes=10)
+
+    with session_factory() as db:
+        first_incident = Incident(
+            service_id=service_id,
+            title="First outage",
+            status="open",
+            opened_at=first_opened_at,
+        )
+        db.add(first_incident)
+        db.commit()
+
+        first_incident.status = "resolved"
+        first_incident.resolved_at = first_resolved_at
+        db.commit()
+
+        db.add_all(
+            [
+                Incident(
+                    service_id=service_id,
+                    title="Second resolved outage",
+                    status="resolved",
+                    opened_at=second_opened_at,
+                    resolved_at=second_resolved_at,
+                ),
+                Incident(
+                    service_id=service_id,
+                    title="Later outage",
+                    status="open",
+                    opened_at=third_opened_at,
+                ),
+            ]
+        )
+        db.commit()
+
+        incidents = db.scalars(
+            select(Incident).where(Incident.service_id == service_id)
+        ).all()
+
+    assert [incident.status for incident in incidents].count("resolved") == 2
+    assert [incident.status for incident in incidents].count("open") == 1
+
+
+def test_partial_unique_index_allows_open_incidents_for_different_services(
+    session_factory: sessionmaker[Session],
+) -> None:
+    first_service_id = add_service(session_factory, "First open service")
+    second_service_id = add_service(session_factory, "Second open service")
+
+    with session_factory() as db:
+        db.add_all(
+            [
+                Incident(
+                    service_id=first_service_id,
+                    title="First service outage",
+                    status="open",
+                ),
+                Incident(
+                    service_id=second_service_id,
+                    title="Second service outage",
+                    status="open",
+                ),
+            ]
+        )
+        db.commit()
+
+        incidents = db.scalars(
+            select(Incident).where(Incident.status == "open")
+        ).all()
+
+    assert {incident.service_id for incident in incidents} == {
+        first_service_id,
+        second_service_id,
+    }
+
+
 def transport_for(
     handler: Callable[[httpx2.Request], httpx2.Response],
 ) -> httpx2.MockTransport:
     """Create the installed httpx2 package's mocked transport."""
 
     return httpx2.MockTransport(handler)
+
+
+def test_persistence_locks_service_row_with_for_update() -> None:
+    db = Mock(spec=Session)
+
+    monitoring_service._lock_service_row(db, 42)
+
+    statement = db.execute.call_args.args[0]
+    compiled_sql = str(statement.compile(dialect=postgresql.dialect()))
+    assert "FROM services" in compiled_sql
+    assert "services.id =" in compiled_sql
+    assert "FOR UPDATE" in compiled_sql
+
+
+def test_monitoring_sweep_updates_incident_lifecycle(
+    session_factory: sessionmaker[Session],
+) -> None:
+    service_id = add_service(session_factory, "Automatic incident lifecycle")
+
+    def run_check(status_code: int) -> None:
+        result = run_monitoring_sweep(
+            session_factory,
+            transport=transport_for(
+                lambda request: httpx2.Response(status_code, request=request),
+            ),
+        )
+        assert result.persisted == 1
+        assert result.persistence_failures == 0
+
+    run_check(503)
+    [first_incident] = read_incidents(session_factory)
+    assert first_incident.service_id == service_id
+    assert first_incident.status == "open"
+    first_opened_at = first_incident.opened_at
+
+    run_check(502)
+    [still_open] = read_incidents(session_factory)
+    assert still_open.id == first_incident.id
+    assert still_open.status == "open"
+    assert still_open.opened_at == first_opened_at
+
+    run_check(200)
+    [resolved] = read_incidents(session_factory)
+    assert resolved.id == first_incident.id
+    assert resolved.status == "resolved"
+    assert resolved.resolved_at is not None
+
+    first_resolved_at = resolved.resolved_at
+    run_check(503)
+    incidents = read_incidents(session_factory)
+    assert len(incidents) == 2
+    assert incidents[0].id == first_incident.id
+    assert incidents[0].status == "resolved"
+    assert incidents[0].resolved_at == first_resolved_at
+    assert incidents[1].service_id == service_id
+    assert incidents[1].status == "open"
+    assert len(read_checks(session_factory)) == 4
+
+
+def test_incident_creation_failure_rolls_back_check_and_sweep_continues(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first_service_id = add_service(session_factory, "Incident failure")
+    second_service_id = add_service(session_factory, "Following service")
+    update_incident = monitoring_service.update_incident_for_check
+
+    def fail_after_first_incident_is_added(db: Session, check: ServiceCheck) -> None:
+        update_incident(db, check)
+        if check.service_id == first_service_id:
+            raise SQLAlchemyError("private incident persistence detail")
+
+    monkeypatch.setattr(
+        monitoring_service,
+        "update_incident_for_check",
+        fail_after_first_incident_is_added,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="app.services.monitoring_service"):
+        result = run_monitoring_sweep(
+            session_factory,
+            transport=transport_for(
+                lambda request: httpx2.Response(503, request=request),
+            ),
+        )
+
+    assert result.attempted == 2
+    assert result.persisted == 1
+    assert result.persistence_failures == 1
+    assert [check.service_id for check in read_checks(session_factory)] == [
+        second_service_id
+    ]
+    incidents = read_incidents(session_factory)
+    assert [incident.service_id for incident in incidents] == [second_service_id]
+    assert f"service_id={first_service_id}" in caplog.text
+    assert "exception_type=SQLAlchemyError" in caplog.text
+    assert "private incident persistence detail" not in caplog.text
+
+
+def test_incident_resolution_failure_rolls_back_check_and_incident_update(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service_id = add_service(session_factory, "Incident recovery failure")
+    run_monitoring_sweep(
+        session_factory,
+        transport=transport_for(
+            lambda request: httpx2.Response(503, request=request),
+        ),
+    )
+    [open_incident] = read_incidents(session_factory)
+    update_incident = monitoring_service.update_incident_for_check
+
+    def fail_after_resolution(db: Session, check: ServiceCheck) -> None:
+        update_incident(db, check)
+        if check.is_available:
+            raise SQLAlchemyError("private incident resolution detail")
+
+    monkeypatch.setattr(monitoring_service, "update_incident_for_check", fail_after_resolution)
+
+    result = run_monitoring_sweep(
+        session_factory,
+        transport=transport_for(
+            lambda request: httpx2.Response(200, request=request),
+        ),
+    )
+
+    assert result.persisted == 0
+    assert result.persistence_failures == 1
+    assert len(read_checks(session_factory)) == 1
+    [unchanged_incident] = read_incidents(session_factory)
+    assert unchanged_incident.id == open_incident.id
+    assert unchanged_incident.service_id == service_id
+    assert unchanged_incident.status == "open"
+    assert unchanged_incident.resolved_at is None
 
 
 def test_successful_response_is_persisted(
@@ -768,7 +1019,7 @@ def test_failed_persistence_rolls_back_and_sweep_continues(
             nonlocal should_fail
             if should_fail and any(
                 isinstance(item, ServiceCheck) and item.service_id == first_id
-                for item in self.new
+                for item in self.identity_map.values()
             ):
                 should_fail = False
                 raise SQLAlchemyError("private database detail")
@@ -850,7 +1101,7 @@ def test_unexpected_persistence_exception_rolls_back_and_continues(
             nonlocal should_fail
             if should_fail and any(
                 isinstance(item, ServiceCheck) and item.service_id == first_id
-                for item in self.new
+                for item in self.identity_map.values()
             ):
                 should_fail = False
                 raise RuntimeError("private persistence detail")

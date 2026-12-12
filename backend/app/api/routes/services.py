@@ -1,7 +1,7 @@
 """CRUD endpoints for services owned by the development account."""
 
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import AwareDatetime
@@ -11,7 +11,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.session import get_db
 from app.models import Service, User
-from app.schemas import ServiceCheckRead, ServiceCreate, ServiceRead, ServiceUpdate
+from app.schemas import (
+    IncidentRead,
+    ServiceCheckRead,
+    ServiceCreate,
+    ServiceRead,
+    ServiceUpdate,
+)
+from app.services.incident_service import list_incidents
 from app.services.monitoring_service import run_single_service_check
 from app.services.service_check_service import list_service_checks
 from app.services.service_service import (
@@ -147,13 +154,48 @@ def read_service_checks(
             limit=limit,
             offset=offset,
         )
-    except HTTPException:
-        raise
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to retrieve service checks",
+        ) from None
+
+
+@router.get("/{service_id}/incidents", response_model=list[IncidentRead])
+def read_service_incidents(
+    service_id: int,
+    db: DatabaseSession,
+    owner_id: DevelopmentOwnerId,
+    incident_status: Annotated[
+        Literal["open", "resolved"] | None,
+        Query(alias="status"),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[IncidentRead]:
+    """Return paginated incident history for one owned service."""
+
+    try:
+        service = get_service(db, service_id, owner_id)
+        if service is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Service not found",
+            )
+        return list_incidents(
+            db,
+            service_id,
+            owner_id,
+            status=incident_status,
+            limit=limit,
+            offset=offset,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to retrieve service incidents",
         ) from None
 
 
@@ -178,12 +220,10 @@ def create_service_check(
         service_url = service.url
         db.rollback()
         return run_single_service_check(checked_service_id, service_url)
-    except HTTPException:
-        raise
-    except Exception as error:
+    except SQLAlchemyError as error:
         try:
             db.rollback()
-        except Exception:
+        except SQLAlchemyError:
             pass
         logger.error(
             "Manual service check failed: service_id=%s exception_type=%s",
@@ -211,8 +251,6 @@ def update_service(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
 
         return update_service_record(db, service, payload)
-    except HTTPException:
-        raise
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
@@ -234,8 +272,6 @@ def delete_service(
         if service is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
         delete_service_record(db, service)
-    except HTTPException:
-        raise
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
