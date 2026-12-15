@@ -1,5 +1,10 @@
 """Tests for incident lifecycle transitions using isolated SQLite."""
 
+# Pytest injects fixtures by name; SQLAlchemy 2 sessionmaker is generic, although
+# Astroid cannot infer its subscription. Descriptive test names replace docstrings.
+# Explicit True/False comparisons assert the exact boolean values of incident states.
+# pylint: disable=missing-function-docstring,redefined-outer-name,unsubscriptable-object,use-implicit-booleaness-not-comparison
+
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 

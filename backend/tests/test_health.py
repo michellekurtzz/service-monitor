@@ -1,5 +1,8 @@
 """Tests for application and database health endpoints."""
 
+# Pytest injects fixtures by name; test names describe behavior without docstrings.
+# pylint: disable=missing-function-docstring,redefined-outer-name
+
 import os
 from collections.abc import Generator
 from unittest.mock import Mock, patch

@@ -13,7 +13,7 @@ def list_services(
     owner_id: int,
     is_active: bool | None = None,
 ) -> list[Service]:
-    """Return services belonging to the configured development owner."""
+    """Return services belonging to the authenticated user."""
 
     statement = select(Service).where(Service.user_id == owner_id)
     if is_active is not None:
@@ -22,7 +22,7 @@ def list_services(
 
 
 def get_service(db: Session, service_id: int, owner_id: int) -> Service | None:
-    """Return one service only when it belongs to the configured owner."""
+    """Return one service only when it belongs to the authenticated user."""
 
     statement = select(Service).where(
         Service.id == service_id,

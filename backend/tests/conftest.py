@@ -1,5 +1,8 @@
 """Fixtures for API tests that do not run application background jobs."""
 
+# Keep imports lazy so test modules can set isolated environment values first.
+# pylint: disable=import-outside-toplevel
+
 import pytest
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError

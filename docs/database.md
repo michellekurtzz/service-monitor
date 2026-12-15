@@ -6,14 +6,14 @@ Service Monitor currently defines four PostgreSQL tables: `users`, `services`, `
 
 ### `users`
 
-Stores user records that own services. Registration and authentication are not implemented, but the table is part of the database model.
+Stores registered user accounts that own services. Registration and login are provided by the authentication API; passwords are stored only as hashes.
 
 | Column | Type | Constraints and purpose |
 | --- | --- | --- |
 | `id` | `INTEGER` | Generated primary key. |
 | `name` | `VARCHAR(100)` | Required display name. |
 | `email` | `VARCHAR(254)` | Required and unique. |
-| `password_hash` | `VARCHAR(255)` | Required password-hash field; there is no current registration flow that populates it. |
+| `password_hash` | `VARCHAR(255)` | Required password hash; never returned by the API. |
 | `created_at` | `TIMESTAMPTZ` | Required; defaults to `CURRENT_TIMESTAMP`. |
 
 ### `services`
@@ -113,8 +113,8 @@ To inspect which revision a particular configured database has applied:
 
 ## Ownership and monitoring behavior
 
-Authentication is not implemented. The service API scopes operations to the one existing user selected by the server-side `SERVICE_MONITOR_DEV_USER_ID` setting; clients cannot choose the owner. There is no registration endpoint or seed script, so the development-owner row must be provisioned through trusted local database setup before its ID is configured. The API returns `503` if the setting is missing or the row does not exist. This is a local development arrangement, not per-user authentication.
+`POST /auth/register` creates an account and `POST /auth/login` issues a short-lived Bearer access token. All service API endpoints require that token. The authenticated user is loaded from `users`; service creation uses that persisted user's ID, and the client cannot choose the owner. Listing, retrieval, updates, deletion, manual checks, and history queries are restricted to services owned by that user. A missing or unowned service returns `404`.
 
-The service-check history, manual-check, and incident-history endpoints are scoped to services belonging to that configured owner. They do not expose records for services owned by another user. Incident history optionally filters by `status` (`open` or `resolved`), defaults to 50 records, accepts page sizes from 1 to 100, and supports a nonnegative offset. Invalid filter or pagination values return `422`. Results are ordered by `opened_at DESC, id DESC`, with no total-count query. Manual checks run immediately and return `201` when the result is persisted. A destination HTTP error, timeout, connection failure, or rejected SSRF destination is recorded as an unavailable check; it does not by itself cause an API error. A failure to persist the result is an internal API error.
+No ownership migration or data transfer is performed by the authentication integration. Existing service rows remain associated with their current `services.user_id`; access follows the corresponding persisted user account. Incident history optionally filters by `status` (`open` or `resolved`), defaults to 50 records, accepts page sizes from 1 to 100, and supports a nonnegative offset. Invalid filter or pagination values return `422`. Results are ordered by `opened_at DESC, id DESC`, with no total-count query. Manual checks run immediately and return `201` when the result is persisted. A destination HTTP error, timeout, connection failure, or rejected SSRF destination is recorded as an unavailable check; it does not by itself cause an API error. A failure to persist the result is an internal API error.
 
-The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects only rows where `services.is_active` is true, checks them, and attempts to persist a `service_checks` row for each result. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.
+The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects all rows where `services.is_active` is true, regardless of owner, checks them, and attempts to persist a `service_checks` row for each result. The scheduler does not use HTTP authentication. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.

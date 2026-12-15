@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from .user import User
 
 
-class Service(Base):
+class Service(Base):  # pylint: disable=too-few-public-methods
     """A URL registered by one user, with a monitoring-enabled flag."""
 
     __tablename__ = "services"

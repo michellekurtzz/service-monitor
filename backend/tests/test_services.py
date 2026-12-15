@@ -1,4 +1,9 @@
-"""Tests for the service CRUD API using an isolated in-memory database."""
+"""Tests for service, check, and incident API behavior using an isolated in-memory database."""
+
+# Pytest injects fixtures by name; SQLAlchemy 2 sessionmaker is generic, although
+# Astroid cannot infer its subscription. Test names and helper classes are descriptive.
+# Explicit True/False comparisons assert the exact boolean values returned by the API.
+# pylint: disable=missing-function-docstring,missing-class-docstring,redefined-outer-name,unsubscriptable-object,use-implicit-booleaness-not-comparison
 
 import os
 import socket
@@ -8,9 +13,11 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx2
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -24,12 +31,15 @@ with patch.dict(
         "POSTGRES_PASSWORD": "test-only-placeholder",
     },
 ):
+    from app.core.config import settings
+    from app.core.security import create_access_token
     from app.api.routes import services as services_routes
-    from app.api.routes.services import get_development_owner_id
     from app.database.base import Base
     from app.database.session import get_db
     from app.models import Incident, Service, ServiceCheck, User
     from app.services import monitoring_service
+
+TEST_JWT_SECRET = "service-route-test-secret-with-at-least-32-bytes"
 
 
 @pytest.fixture
@@ -64,10 +74,16 @@ def session_factory() -> Generator[sessionmaker[Session], None, None]:
 def client(
     session_factory: sessionmaker[Session],
     api_test_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[TestClient, None, None]:
-    """Override database and owner dependencies with isolated test values."""
+    """Use a persisted test user and real bearer authentication with SQLite."""
 
     api_test_app.dependency_overrides.clear()
+    monkeypatch.setattr(
+        settings,
+        "jwt_secret_key",
+        SecretStr(TEST_JWT_SECRET),
+    )
 
     def override_get_db() -> Generator[Session, None, None]:
         db = session_factory()
@@ -77,8 +93,10 @@ def client(
             db.close()
 
     api_test_app.dependency_overrides[get_db] = override_get_db
-    api_test_app.dependency_overrides[get_development_owner_id] = lambda: 1
     with TestClient(api_test_app) as test_client:
+        test_client.headers["Authorization"] = (
+            f"Bearer {create_access_token(1)}"
+        )
         yield test_client
     api_test_app.dependency_overrides.clear()
 
@@ -103,10 +121,10 @@ def mock_manual_monitoring(
     requested_urls: list[str] = []
 
     def resolve_public_address(
-        hostname: str,
+        _hostname: str,
         port: int | str | None,
         *,
-        type: int,
+        type: int,  # pylint: disable=redefined-builtin
     ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
         return [
             (
@@ -159,6 +177,31 @@ def add_service_record(
         db.add(service)
         db.commit()
         return service.id
+
+
+def add_user_record(
+    session_factory: sessionmaker[Session],
+    user_id: int,
+) -> None:
+    """Persist another user for authenticated ownership-isolation tests."""
+
+    with session_factory() as db:
+        if db.get(User, user_id) is None:
+            db.add(
+                User(
+                    id=user_id,
+                    name=f"Test user {user_id}",
+                    email=f"user-{user_id}@example.test",
+                    password_hash="test-only-placeholder",
+                )
+            )
+            db.commit()
+
+
+def auth_headers(user_id: int) -> dict[str, str]:
+    """Create a signed test token header for an already-persisted test user."""
+
+    return {"Authorization": f"Bearer {create_access_token(user_id)}"}
 
 
 def add_service_check(
@@ -1091,7 +1134,10 @@ def test_incident_history_includes_automatic_and_manual_check_incidents(
     assert manual_history.json()[0]["status"] == "open"
 
 
-def test_create_service_persists_service_for_development_owner(client: TestClient) -> None:
+def test_create_service_persists_service_for_authenticated_user(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
     response = client.post("/services", json=create_payload())
 
     assert response.status_code == 201
@@ -1105,6 +1151,10 @@ def test_create_service_persists_service_for_development_owner(client: TestClien
         "created_at": result["created_at"],
         "updated_at": result["updated_at"],
     }
+    with session_factory() as db:
+        service = db.get(Service, result["id"])
+        assert service is not None
+        assert service.user_id == 1
 
 
 def test_create_service_rejects_invalid_url(client: TestClient) -> None:
@@ -1157,13 +1207,15 @@ def test_patch_service_rejects_url_credentials_without_echoing_them(
     ("legacy_url", "expected_url", "username", "password"),
     [
         (
-            "https://legacy-user-marker:legacy-password-marker@example.test:8443/health?region=west#status",
+            "https://legacy-user-marker:legacy-password-marker@"
+            "example.test:8443/health?region=west#status",
             "https://example.test:8443/health?region=west#status",
             "legacy-user-marker",
             "legacy-password-marker",
         ),
         (
-            "https://ipv6-user-marker:ipv6-password-marker@[2001:db8::5]:9443/health?region=west#status",
+            "https://ipv6-user-marker:ipv6-password-marker@"
+            "[2001:db8::5]:9443/health?region=west#status",
             "https://[2001:db8::5]:9443/health?region=west#status",
             "ipv6-user-marker",
             "ipv6-password-marker",
@@ -1335,3 +1387,156 @@ def test_delete_nonexistent_service_returns_404(client: TestClient) -> None:
     response = client.delete("/services/999")
 
     assert response.status_code == 404
+
+
+def test_service_routes_require_valid_bearer_authentication(
+    client: TestClient,
+) -> None:
+    with TestClient(client.app) as anonymous_client:
+        missing_token = anonymous_client.get("/services")
+
+    invalid_token = client.get(
+        "/services",
+        headers={"Authorization": "Bearer invalid-token"},
+    )
+    expired_token = jwt.encode(
+        {
+            "sub": "1",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=1),
+        },
+        TEST_JWT_SECRET,
+        algorithm="HS256",
+    )
+    expired = client.get(
+        "/services",
+        headers={"Authorization": f"Bearer {expired_token}"},
+    )
+
+    for response in (missing_token, invalid_token, expired):
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+        assert response.json() == {"detail": "Could not validate credentials"}
+
+
+def test_authenticated_users_create_and_list_only_their_services(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    add_user_record(session_factory, 2)
+
+    user_a_response = client.post(
+        "/services",
+        json=create_payload(name="User A service"),
+    )
+    assert user_a_response.status_code == 201
+    user_a_service_id = user_a_response.json()["id"]
+
+    user_b_headers = auth_headers(2)
+    forged_owner_response = client.post(
+        "/services",
+        headers=user_b_headers,
+        json=create_payload(name="Forged owner", user_id=1),
+    )
+    assert forged_owner_response.status_code == 422
+
+    user_b_response = client.post(
+        "/services",
+        headers=user_b_headers,
+        json=create_payload(name="User B service"),
+    )
+    assert user_b_response.status_code == 201
+    user_b_service_id = user_b_response.json()["id"]
+
+    with session_factory() as db:
+        user_a_service = db.get(Service, user_a_service_id)
+        user_b_service = db.get(Service, user_b_service_id)
+        assert user_a_service is not None and user_a_service.user_id == 1
+        assert user_b_service is not None and user_b_service.user_id == 2
+
+    user_a_listing = client.get("/services")
+    user_b_listing = client.get("/services", headers=user_b_headers)
+    assert [service["id"] for service in user_a_listing.json()] == [user_a_service_id]
+    assert [service["id"] for service in user_b_listing.json()] == [user_b_service_id]
+
+
+def test_users_cannot_retrieve_update_or_delete_another_users_service(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    add_user_record(session_factory, 2)
+    user_a_service = client.post(
+        "/services",
+        json=create_payload(name="Private to user A"),
+    ).json()
+    user_b_headers = auth_headers(2)
+    service_id = user_a_service["id"]
+
+    assert client.get(
+        f"/services/{service_id}",
+        headers=user_b_headers,
+    ).status_code == 404
+    assert client.patch(
+        f"/services/{service_id}",
+        headers=user_b_headers,
+        json={"name": "Attempted update"},
+    ).status_code == 404
+    assert client.delete(
+        f"/services/{service_id}",
+        headers=user_b_headers,
+    ).status_code == 404
+
+    assert client.get(f"/services/{service_id}").status_code == 200
+    assert client.patch(
+        f"/services/{service_id}",
+        json={"description": "Updated by user A"},
+    ).status_code == 200
+    assert client.delete(f"/services/{service_id}").status_code == 204
+
+    with session_factory() as db:
+        assert db.get(Service, service_id) is None
+
+
+def test_service_checks_and_histories_are_scoped_to_authenticated_owner(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_user_record(session_factory, 2)
+    service = client.post(
+        "/services",
+        json=create_payload(name="User A monitored service"),
+    ).json()
+    checked_at = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    check_id = add_service_check(session_factory, service["id"], checked_at)
+    incident_id = add_incident_record(
+        session_factory,
+        service["id"],
+        checked_at,
+    )
+    requested_urls = mock_manual_monitoring(monkeypatch, session_factory)
+    user_b_headers = auth_headers(2)
+
+    user_b_manual_check = client.post(
+        f"/services/{service['id']}/checks",
+        headers=user_b_headers,
+    )
+    user_b_checks = client.get(
+        f"/services/{service['id']}/checks",
+        headers=user_b_headers,
+    )
+    user_b_incidents = client.get(
+        f"/services/{service['id']}/incidents",
+        headers=user_b_headers,
+    )
+    assert user_b_manual_check.status_code == 404
+    assert user_b_checks.status_code == user_b_incidents.status_code == 404
+    assert requested_urls == []
+
+    user_a_manual_check = client.post(f"/services/{service['id']}/checks")
+    user_a_checks = client.get(f"/services/{service['id']}/checks")
+    user_a_incidents = client.get(f"/services/{service['id']}/incidents")
+    assert user_a_manual_check.status_code == 201
+    assert len(requested_urls) == 1
+    assert user_a_checks.status_code == user_a_incidents.status_code == 200
+    assert check_id in [check["id"] for check in user_a_checks.json()]
+    assert [incident["id"] for incident in user_a_incidents.json()] == [incident_id]

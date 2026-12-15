@@ -23,16 +23,19 @@ async def validation_exception_handler(
     _request: Request,
     exception: RequestValidationError,
 ) -> JSONResponse:
-    """Keep invalid URL values out of API validation responses."""
+    """Return validation errors without echoing submitted input values."""
 
-    errors = exception.errors()
-    for error in errors:
-        location = error.get("loc", ())
-        if location and location[-1] == "url":
-            error.pop("input", None)
+    safe_errors = [
+        {
+            key: error[key]
+            for key in ("loc", "msg", "type")
+            if key in error
+        }
+        for error in exception.errors()
+    ]
     return JSONResponse(
         status_code=422,
-        content={"detail": jsonable_encoder(errors)},
+        content={"detail": jsonable_encoder(safe_errors)},
     )
 
 
@@ -50,7 +53,8 @@ async def _shutdown_scheduler(scheduler: BackgroundScheduler) -> None:
     except asyncio.CancelledError as cancellation:
         try:
             await shutdown_task
-        except Exception as error:
+        # Preserve cancellation if third-party scheduler shutdown also fails.
+        except Exception as error:  # pylint: disable=broad-exception-caught
             logger.error(
                 "Monitoring scheduler shutdown failed during cancellation: "
                 "exception_type=%s",
@@ -70,10 +74,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.monitoring_scheduler = scheduler
     try:
         scheduler.start()
-    except BaseException as error:
+    # Clean up on any startup interruption, then re-raise the original exception.
+    except BaseException as error:  # pylint: disable=broad-exception-caught
         try:
             await _shutdown_scheduler(scheduler)
-        except BaseException as cleanup_error:
+        # Cleanup failure must not replace the original startup exception.
+        except BaseException as cleanup_error:  # pylint: disable=broad-exception-caught
             logger.error(
                 "Monitoring scheduler cleanup after startup failure failed: "
                 "exception_type=%s",

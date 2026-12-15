@@ -1,5 +1,8 @@
 """Tests for the partial unique incident index migration on isolated SQLite."""
 
+# Pytest injects the migration connection fixture by name; test names are descriptive.
+# pylint: disable=missing-function-docstring,redefined-outer-name
+
 from collections.abc import Callable, Generator
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path

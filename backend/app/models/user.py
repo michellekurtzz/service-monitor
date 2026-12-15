@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from .service import Service
 
 
-class User(Base):
+class User(Base):  # pylint: disable=too-few-public-methods
     """An application user who owns registered services."""
 
     __tablename__ = "users"

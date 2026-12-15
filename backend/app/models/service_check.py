@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from .service import Service
 
 
-class ServiceCheck(Base):
+class ServiceCheck(Base):  # pylint: disable=too-few-public-methods
     """The recorded outcome and timing of a service availability check."""
 
     __tablename__ = "service_checks"

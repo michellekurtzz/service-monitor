@@ -1,0 +1,10 @@
+[MAIN]
+# pytest.ini is not read by Pylint; backend is the source root for app.* imports.
+source-roots=backend
+py-version=3.14
+
+# Do not walk virtual environments, caches, or generated frontend/build output.
+ignore=.venv,venv,__pycache__,.pytest_cache,node_modules,dist,build
+
+# Avoid persisting Pylint's collected analysis data between runs.
+persistent=no

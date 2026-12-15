@@ -1,0 +1,3 @@
+# Backend runtime and test dependencies plus development-only lint tooling.
+-r backend/requirements.txt
+pylint==4.2.0

@@ -93,7 +93,8 @@ def run_monitoring_sweep(
 
                 try:
                     _persist_check(session_factory, _service_check(service_id, outcome))
-                except Exception as error:
+                # Isolate persistence failures so later services are still checked.
+                except Exception as error:  # pylint: disable=broad-exception-caught
                     persistence_failures += 1
                     logger.error(
                         "Failed to persist monitoring result: service_id=%s "
@@ -179,7 +180,7 @@ def _service_check(service_id: int, outcome: _CheckOutcome) -> ServiceCheck:
 
 
 def _get_active_services(session_factory: SessionFactory) -> list[tuple[int, str]]:
-    """Load service IDs and URLs, then release the read session before requests."""
+    """Convert each result row to a plain `(service_id, url)` tuple before closing the session."""
 
     db = session_factory()
     try:
@@ -188,7 +189,12 @@ def _get_active_services(session_factory: SessionFactory) -> list[tuple[int, str
             .where(Service.is_active.is_(True))
             .order_by(Service.id)
         )
-        return [(service_id, url) for service_id, url in db.execute(statement).all()]
+        # Project Row objects into detached value tuples for use after session close.
+        # pylint: disable-next=unnecessary-comprehension
+        return [
+            (service_id, url)
+            for service_id, url in db.execute(statement).all()
+        ]
     except SQLAlchemyError:
         db.rollback()
         raise
@@ -202,7 +208,7 @@ def _check_url(
     url: str,
     timeout_seconds: float,
 ) -> _CheckOutcome:
-    """Send one GET request and translate its outcome into stored check fields."""
+    """Send one GET request and convert its response or failure into a check outcome."""
 
     if not _is_public_destination(url):
         logger.warning(
@@ -228,7 +234,8 @@ def _check_url(
         return _request_failure(started_at, "Invalid service URL")
     except HTTPError:
         return _request_failure(started_at, "HTTP request failed")
-    except Exception as error:
+    # Normalize unexpected HTTP client or transport errors as persisted check results.
+    except Exception as error:  # pylint: disable=broad-exception-caught
         logger.warning(
             "Unexpected HTTP request failure: service_id=%s exception_type=%s",
             service_id,

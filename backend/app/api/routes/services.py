@@ -1,4 +1,4 @@
-"""CRUD endpoints for services owned by the development account."""
+"""CRUD endpoints for services owned by and scoped to the authenticated user."""
 
 import logging
 from typing import Annotated, Literal
@@ -8,9 +8,9 @@ from pydantic import AwareDatetime
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.api.dependencies import CurrentUser
 from app.database.session import get_db
-from app.models import Service, User
+from app.models import Service
 from app.schemas import (
     IncidentRead,
     ServiceCheckRead,
@@ -34,44 +34,16 @@ DatabaseSession = Annotated[Session, Depends(get_db)]
 logger = logging.getLogger(__name__)
 
 
-def get_development_owner_id(db: DatabaseSession) -> int:
-    """Resolve the one server-configured owner used until authentication exists."""
-
-    owner_id = settings.service_monitor_dev_user_id
-    if owner_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Development service owner is not configured",
-        )
-    try:
-        owner_exists = db.get(User, owner_id) is not None
-    except SQLAlchemyError:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Development service owner is unavailable",
-        ) from None
-    if not owner_exists:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Development service owner is not configured",
-        )
-    return owner_id
-
-
-DevelopmentOwnerId = Annotated[int, Depends(get_development_owner_id)]
-
-
 @router.post("", response_model=ServiceRead, status_code=status.HTTP_201_CREATED)
 def create_service(
     payload: ServiceCreate,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
 ) -> ServiceRead:
-    """Create a service belonging to the configured development owner."""
+    """Create a service belonging to the authenticated user."""
 
     try:
-        return create_service_record(db, owner_id, payload)
+        return create_service_record(db, current_user.id, payload)
     except SQLAlchemyError:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -82,13 +54,13 @@ def create_service(
 @router.get("", response_model=list[ServiceRead])
 def read_services(
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
     is_active: Annotated[bool | None, Query()] = None,
 ) -> list[Service]:
-    """List services owned by the configured development account."""
+    """List services owned by the authenticated user."""
 
     try:
-        return list_services(db, owner_id, is_active)
+        return list_services(db, current_user.id, is_active)
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
@@ -101,12 +73,12 @@ def read_services(
 def read_service(
     service_id: int,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
 ) -> Service:
-    """Retrieve a service owned by the configured development account."""
+    """Retrieve a service owned by the authenticated user."""
 
     try:
-        service = get_service(db, service_id, owner_id)
+        service = get_service(db, service_id, current_user.id)
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
@@ -122,14 +94,14 @@ def read_service(
 def read_service_checks(
     service_id: int,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
     start_date: Annotated[AwareDatetime | None, Query()] = None,
     end_date: Annotated[AwareDatetime | None, Query()] = None,
     is_available: Annotated[bool | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ServiceCheckRead]:
-    """Return recent checks for one service belonging to the development owner."""
+    """Return recent checks for one service belonging to the authenticated user."""
 
     if start_date is not None and end_date is not None and start_date >= end_date:
         raise HTTPException(
@@ -138,7 +110,7 @@ def read_service_checks(
         )
 
     try:
-        service = get_service(db, service_id, owner_id)
+        service = get_service(db, service_id, current_user.id)
         if service is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -147,7 +119,7 @@ def read_service_checks(
         return list_service_checks(
             db,
             service_id,
-            owner_id,
+            current_user.id,
             start_date=start_date,
             end_date=end_date,
             is_available=is_available,
@@ -166,7 +138,7 @@ def read_service_checks(
 def read_service_incidents(
     service_id: int,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
     incident_status: Annotated[
         Literal["open", "resolved"] | None,
         Query(alias="status"),
@@ -177,7 +149,7 @@ def read_service_incidents(
     """Return paginated incident history for one owned service."""
 
     try:
-        service = get_service(db, service_id, owner_id)
+        service = get_service(db, service_id, current_user.id)
         if service is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -186,7 +158,7 @@ def read_service_incidents(
         return list_incidents(
             db,
             service_id,
-            owner_id,
+            current_user.id,
             status=incident_status,
             limit=limit,
             offset=offset,
@@ -207,12 +179,12 @@ def read_service_incidents(
 def create_service_check(
     service_id: int,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
 ) -> ServiceCheckRead:
-    """Run and persist an immediate check for one owned service."""
+    """Run and persist an immediate check for one service owned by the user."""
 
     try:
-        service = get_service(db, service_id, owner_id)
+        service = get_service(db, service_id, current_user.id)
         if service is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
 
@@ -241,12 +213,12 @@ def update_service(
     service_id: int,
     payload: ServiceUpdate,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
 ) -> ServiceRead:
-    """Update only supplied fields of a service owned by the development account."""
+    """Update only supplied fields of a service owned by the authenticated user."""
 
     try:
-        service = get_service(db, service_id, owner_id)
+        service = get_service(db, service_id, current_user.id)
         if service is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
 
@@ -263,12 +235,12 @@ def update_service(
 def delete_service(
     service_id: int,
     db: DatabaseSession,
-    owner_id: DevelopmentOwnerId,
+    current_user: CurrentUser,
 ) -> Response:
     """Delete an owned service and its cascading history records."""
 
     try:
-        service = get_service(db, service_id, owner_id)
+        service = get_service(db, service_id, current_user.id)
         if service is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
         delete_service_record(db, service)

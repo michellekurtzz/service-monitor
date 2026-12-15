@@ -10,7 +10,7 @@ ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
 
 class Settings(BaseSettings):
-    """Database connection settings for local development."""
+    """Database, authentication, and monitoring settings for the application."""
 
     model_config = SettingsConfigDict(
         env_file=ROOT_ENV_FILE,
@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     postgres_password: SecretStr
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5433
-    service_monitor_dev_user_id: int | None = Field(default=None, gt=0)
+    jwt_secret_key: SecretStr | None = None
+    access_token_expire_minutes: int = Field(default=20, gt=0, le=1440)
     monitoring_timeout_seconds: float = Field(
         default=10.0,
         gt=0,

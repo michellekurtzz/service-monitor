@@ -1,4 +1,9 @@
-"""Tests for the monitoring sweep with mocked HTTP and isolated SQLite."""
+"""Tests for automatic and manual monitoring with mocked HTTP and isolated SQLite."""
+
+# Pytest injects fixtures by name; SQLAlchemy 2 sessionmaker is generic, although
+# Astroid cannot infer its subscription. Test names and helper classes are descriptive.
+# Explicit True/False comparisons assert the exact boolean values returned by the checks.
+# pylint: disable=missing-function-docstring,missing-class-docstring,redefined-outer-name,unsubscriptable-object,use-implicit-booleaness-not-comparison
 
 import logging
 import os
@@ -37,10 +42,10 @@ def use_synthetic_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve test hostnames to a synthetic public address without networking."""
 
     def resolve_public_address(
-        hostname: str,
+        _hostname: str,
         port: int | str | None,
         *,
-        type: int,
+        type: int,  # pylint: disable=redefined-builtin
     ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
         return [
             (
@@ -237,7 +242,7 @@ def transport_for(
 def test_persistence_locks_service_row_with_for_update() -> None:
     db = Mock(spec=Session)
 
-    monitoring_service._lock_service_row(db, 42)
+    monitoring_service._lock_service_row(db, 42)  # pylint: disable=protected-access
 
     statement = db.execute.call_args.args[0]
     compiled_sql = str(statement.compile(dialect=postgresql.dialect()))
@@ -884,7 +889,9 @@ def test_legacy_url_credentials_are_rejected_without_request_or_leaking_values(
 )
 def test_non_global_ip_addresses_are_rejected(address: str) -> None:
     url_host = f"[{address}]" if ":" in address else address
-    assert not monitoring_service._is_public_destination(f"http://{url_host}/")
+    assert not monitoring_service._is_public_destination(  # pylint: disable=protected-access
+        f"http://{url_host}/"
+    )
 
 
 @pytest.mark.parametrize(
@@ -897,17 +904,18 @@ def test_non_global_ip_addresses_are_rejected(address: str) -> None:
     ],
 )
 def test_public_ip_and_http_urls_are_allowed(url: str) -> None:
-    assert monitoring_service._is_public_destination(url)
+    # The test targets the SSRF validation boundary directly.
+    assert monitoring_service._is_public_destination(url)  # pylint: disable=protected-access
 
 
 def test_hostname_is_rejected_if_dns_returns_any_non_global_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def resolve_mixed_addresses(
-        hostname: str,
-        port: int | str | None,
+        _hostname: str,
+        _port: int | str | None,
         *,
-        type: int,
+        type: int,  # pylint: disable=redefined-builtin
     ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
         return [
             (socket.AF_INET, type, socket.IPPROTO_TCP, "", ("8.8.8.8", 443)),
@@ -916,7 +924,9 @@ def test_hostname_is_rejected_if_dns_returns_any_non_global_address(
 
     monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_mixed_addresses)
 
-    assert not monitoring_service._is_public_destination("https://mixed.example.test/")
+    assert not monitoring_service._is_public_destination(  # pylint: disable=protected-access
+        "https://mixed.example.test/"
+    )
 
 
 def test_sweep_rejects_hostname_with_mixed_public_and_private_dns_results(
@@ -927,10 +937,10 @@ def test_sweep_rejects_hostname_with_mixed_public_and_private_dns_results(
     requested_urls: list[str] = []
 
     def resolve_mixed_addresses(
-        hostname: str,
-        port: int | str | None,
+        _hostname: str,
+        _port: int | str | None,
         *,
-        type: int,
+        type: int,  # pylint: disable=redefined-builtin
     ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
         return [
             (socket.AF_INET, type, socket.IPPROTO_TCP, "", ("8.8.8.8", 443)),
@@ -964,11 +974,12 @@ def test_hostname_is_rejected_when_dns_fails_or_returns_no_addresses(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
+    # Retain type to match the socket.getaddrinfo signature used by this monkeypatch.
     def resolve_no_addresses(
-        hostname: str,
-        port: int | str | None,
+        _hostname: str,
+        _port: int | str | None,
         *,
-        type: int,
+        type: int,  # pylint: disable=redefined-builtin,unused-argument
     ) -> list[tuple[int, int, int, str, tuple[str, int | str]]]:
         if failure == "dns_error":
             raise socket.gaierror("synthetic resolver failure")
@@ -976,7 +987,9 @@ def test_hostname_is_rejected_when_dns_fails_or_returns_no_addresses(
 
     monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_no_addresses)
 
-    assert not monitoring_service._is_public_destination("https://empty.example.test/")
+    assert not monitoring_service._is_public_destination(  # pylint: disable=protected-access
+        "https://empty.example.test/"
+    )
 
 
 def test_redirect_is_not_followed_and_3xx_is_available(

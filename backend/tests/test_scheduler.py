@@ -1,5 +1,8 @@
 """Tests for periodic monitoring configuration and application lifecycle."""
 
+# Pytest test names describe assertions directly; helper test classes are explicit.
+# pylint: disable=missing-function-docstring,missing-class-docstring
+
 import asyncio
 import logging
 import os
@@ -32,6 +35,7 @@ with patch.dict(
     from app.database.session import SessionLocal
     from app.main import _shutdown_scheduler, app
     from app.services.monitoring_service import run_monitoring_sweep
+    from app import main
 
 from app.core.scheduler import create_monitoring_scheduler, log_scheduler_event
 
@@ -63,8 +67,6 @@ class FakeScheduler:
 @pytest.fixture
 def _fake_monitoring_scheduler(monkeypatch: pytest.MonkeyPatch) -> FakeScheduler:
     """Replace only the scheduler factory used by lifecycle tests."""
-
-    from app import main
 
     scheduler = FakeScheduler()
 
@@ -117,7 +119,9 @@ def test_monitoring_interval_rejects_nonpositive_values(
 def test_scheduler_registers_existing_sweep_with_configured_interval() -> None:
     scheduler = create_monitoring_scheduler(interval_seconds=37)
 
-    [job] = scheduler.get_jobs()
+    jobs = scheduler.get_jobs()
+    assert len(jobs) == 1
+    job = jobs[0]
     assert job.func is run_monitoring_sweep
     assert job.kwargs == {"session_factory": SessionLocal}
     assert job.trigger.interval.total_seconds() == 37
@@ -236,9 +240,9 @@ def test_shutdown_waits_for_an_in_flight_synchronous_job() -> None:
     shutdown_started = Event()
 
     class TrackingBackgroundScheduler(BackgroundScheduler):
-        def shutdown(self, wait: bool = True) -> None:
+        def shutdown(self, *args: Any, **kwargs: Any) -> None:
             shutdown_started.set()
-            super().shutdown(wait=wait)
+            super().shutdown(*args, **kwargs)
 
     def blocking_job() -> None:
         job_started.set()

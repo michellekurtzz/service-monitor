@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from .service import Service
 
 
-class Incident(Base):
+class Incident(Base):  # pylint: disable=too-few-public-methods
     """An open or resolved incident for one registered service."""
 
     __tablename__ = "incidents"
