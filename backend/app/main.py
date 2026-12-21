@@ -15,6 +15,7 @@ from starlette.requests import Request
 from app.api.router import api_router
 from app.core.config import settings
 from app.core.scheduler import create_monitoring_scheduler
+from app.core.security import ensure_jwt_signing_ready
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ async def _shutdown_scheduler(scheduler: BackgroundScheduler) -> None:
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Start and stop the process-local monitoring scheduler with the API."""
 
+    ensure_jwt_signing_ready()
     if getattr(application.state, "monitoring_scheduler", None) is not None:
         raise RuntimeError("The monitoring scheduler is already running")
 

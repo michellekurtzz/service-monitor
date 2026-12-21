@@ -21,7 +21,7 @@ from apscheduler.events import (
 from apscheduler.schedulers.background import BackgroundScheduler
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 with patch.dict(
     os.environ,
@@ -32,6 +32,7 @@ with patch.dict(
     },
 ):
     from app.core.config import Settings, settings
+    from app.core.security import JWTConfigurationError
     from app.database.session import SessionLocal
     from app.main import _shutdown_scheduler, app
     from app.services.monitoring_service import run_monitoring_sweep
@@ -68,6 +69,11 @@ class FakeScheduler:
 def _fake_monitoring_scheduler(monkeypatch: pytest.MonkeyPatch) -> FakeScheduler:
     """Replace only the scheduler factory used by lifecycle tests."""
 
+    monkeypatch.setattr(
+        settings,
+        "jwt_secret_key",
+        SecretStr("scheduler-test-secret-with-at-least-32-bytes"),
+    )
     scheduler = FakeScheduler()
 
     def create_scheduler(interval_seconds: int) -> FakeScheduler:
@@ -279,7 +285,7 @@ def test_shutdown_waits_for_an_in_flight_synchronous_job() -> None:
             scheduler.shutdown(wait=True)
 
 
-def test_fastapi_lifespan_starts_once_and_shuts_down_scheduler(
+def test_fastapi_lifespan_starts_with_valid_jwt_secret_and_shuts_down_scheduler(
     _fake_monitoring_scheduler: Any,
 ) -> None:
     with TestClient(app):
@@ -288,9 +294,37 @@ def test_fastapi_lifespan_starts_once_and_shuts_down_scheduler(
         assert _fake_monitoring_scheduler.factory_intervals == [
             settings.monitoring_interval_seconds
         ]
-
     assert _fake_monitoring_scheduler.shutdown_wait_values == [True]
     assert app.state.monitoring_scheduler is None
+
+
+@pytest.mark.parametrize(
+    "configured_secret",
+    [
+        None,
+        "short",
+        "replace_with_a_long_but_documented_placeholder_secret",
+    ],
+    ids=["missing", "too-short", "placeholder"],
+)
+def test_invalid_jwt_secret_prevents_startup_before_scheduler_creation(
+    _fake_monitoring_scheduler: FakeScheduler,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_secret: str | None,
+) -> None:
+    secret = SecretStr(configured_secret) if configured_secret is not None else None
+    monkeypatch.setattr(settings, "jwt_secret_key", secret)
+
+    with pytest.raises(JWTConfigurationError) as error:
+        with TestClient(app):
+            pytest.fail("Application startup should reject invalid JWT configuration")
+
+    assert _fake_monitoring_scheduler.factory_intervals == []
+    assert _fake_monitoring_scheduler.start_calls == 0
+    assert _fake_monitoring_scheduler.shutdown_wait_values == []
+    assert getattr(app.state, "monitoring_scheduler", None) is None
+    if configured_secret is not None:
+        assert configured_secret not in str(error.value)
 
 
 def test_lifespan_cleans_up_scheduler_when_startup_fails(

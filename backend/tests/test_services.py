@@ -17,7 +17,7 @@ import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -37,6 +37,7 @@ with patch.dict(
     from app.database.base import Base
     from app.database.session import get_db
     from app.models import Incident, Service, ServiceCheck, User
+    from app.schemas.service import ServiceCreate, ServiceUpdate
     from app.services import monitoring_service
 
 TEST_JWT_SECRET = "service-route-test-secret-with-at-least-32-bytes"
@@ -646,7 +647,7 @@ def test_manual_check_endpoint_persists_result_and_adds_it_to_history(
         None if expected_available else f"HTTP status {destination_status}"
     )
     assert check["response_time_ms"] >= 0
-    assert requested_urls == [created["url"]]
+    assert requested_urls == ["https://8.8.8.8/"]
     assert refreshes_before_commit == ["ServiceCheck"]
     assert completed_commits == [True]
     assert post_commit_database_operations == []
@@ -674,7 +675,7 @@ def test_manual_check_is_allowed_for_inactive_service_without_activating_it(
     assert response.json()["is_available"] is True
     assert service_after_check.status_code == 200
     assert service_after_check.json()["is_active"] is False
-    assert requested_urls == [created["url"]]
+    assert requested_urls == ["https://8.8.8.8/"]
 
 
 def test_manual_checks_update_incident_lifecycle_for_inactive_service(
@@ -718,8 +719,8 @@ def test_manual_checks_update_incident_lifecycle_for_inactive_service(
     assert recovery_response.json()["is_available"] is True
     assert service_after_checks.status_code == 200
     assert service_after_checks.json()["is_active"] is False
-    assert outage_urls == [created["url"]]
-    assert recovery_urls == [created["url"]]
+    assert outage_urls == ["https://8.8.8.8/"]
+    assert recovery_urls == ["https://8.8.8.8/"]
 
     with session_factory() as db:
         incident = db.get(Incident, incident_id)
@@ -1155,6 +1156,121 @@ def test_create_service_persists_service_for_authenticated_user(
         service = db.get(Service, result["id"])
         assert service is not None
         assert service.user_id == 1
+
+
+@pytest.mark.parametrize(
+    ("schema", "required_fields"),
+    [
+        (ServiceCreate, {"name": "Example service", "url": "https://example.com"}),
+        (ServiceUpdate, {}),
+    ],
+    ids=["create", "update"],
+)
+@pytest.mark.parametrize("description_length", [1, 999, 1000])
+def test_service_schemas_accept_descriptions_through_limit(
+    schema: type[ServiceCreate] | type[ServiceUpdate],
+    required_fields: dict[str, str],
+    description_length: int,
+) -> None:
+    schema.model_validate({
+        **required_fields,
+        "description": "x" * description_length,
+    })
+
+
+@pytest.mark.parametrize(
+    ("schema", "required_fields"),
+    [
+        (ServiceCreate, {"name": "Example service", "url": "https://example.com"}),
+        (ServiceUpdate, {}),
+    ],
+    ids=["create", "update"],
+)
+def test_service_schemas_allow_omitted_or_null_descriptions(
+    schema: type[ServiceCreate] | type[ServiceUpdate],
+    required_fields: dict[str, str],
+) -> None:
+    assert schema.model_validate(required_fields).description is None
+    assert schema.model_validate({**required_fields, "description": None}).description is None
+
+
+@pytest.mark.parametrize(
+    ("schema", "required_fields"),
+    [
+        (ServiceCreate, {"name": "Example service", "url": "https://example.com"}),
+        (ServiceUpdate, {}),
+    ],
+    ids=["create", "update"],
+)
+def test_service_schemas_reject_descriptions_over_limit(
+    schema: type[ServiceCreate] | type[ServiceUpdate],
+    required_fields: dict[str, str],
+) -> None:
+    with pytest.raises(ValidationError):
+        schema.model_validate({
+            **required_fields,
+            "description": "x" * 1001,
+        })
+
+
+def test_create_service_persists_description_at_limit(client: TestClient) -> None:
+    description = "x" * 1000
+
+    response = client.post("/services", json=create_payload(description=description))
+
+    assert response.status_code == 201
+    assert response.json()["description"] == description
+
+
+def test_create_service_rejects_description_over_limit(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+) -> None:
+    description = "x" * 1001
+
+    response = client.post("/services", json=create_payload(description=description))
+
+    assert response.status_code == 422
+    assert description not in response.text
+    with session_factory() as db:
+        assert db.scalars(select(Service)).all() == []
+
+
+def test_patch_service_accepts_description_at_limit_and_null(client: TestClient) -> None:
+    created = client.post("/services", json=create_payload(description="Initial")).json()
+    description = "x" * 1000
+
+    at_limit = client.patch(
+        f"/services/{created['id']}",
+        json={"description": description},
+    )
+    cleared = client.patch(
+        f"/services/{created['id']}",
+        json={"description": None},
+    )
+
+    assert at_limit.status_code == 200
+    assert at_limit.json()["description"] == description
+    assert cleared.status_code == 200
+    assert cleared.json()["description"] is None
+
+
+def test_patch_service_rejects_description_over_limit_without_changing_value(
+    client: TestClient,
+) -> None:
+    created = client.post("/services", json=create_payload(description="Preserve this")).json()
+    description = "x" * 1001
+
+    response = client.patch(
+        f"/services/{created['id']}",
+        json={"description": description},
+    )
+
+    assert response.status_code == 422
+    assert description not in response.text
+    current = client.get(f"/services/{created['id']}")
+    assert current.status_code == 200
+    assert current.json()["description"] == "Preserve this"
 
 
 def test_create_service_rejects_invalid_url(client: TestClient) -> None:

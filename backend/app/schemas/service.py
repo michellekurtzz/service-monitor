@@ -18,6 +18,11 @@ ServiceName = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=150),
 ]
+SERVICE_DESCRIPTION_MAX_LENGTH = 1000
+ServiceDescription = Annotated[
+    str,
+    StringConstraints(max_length=SERVICE_DESCRIPTION_MAX_LENGTH),
+] | None
 
 
 def _reject_url_credentials(value: AnyHttpUrl) -> AnyHttpUrl:
@@ -61,7 +66,7 @@ class ServiceCreate(BaseModel):
 
     name: ServiceName
     url: ServiceUrl
-    description: str | None = None
+    description: ServiceDescription = None
     is_active: bool = True
 
 
@@ -72,7 +77,7 @@ class ServiceUpdate(BaseModel):
 
     name: ServiceName | None = None
     url: ServiceUrl | None = None
-    description: str | None = None
+    description: ServiceDescription = None
     is_active: bool | None = None
 
     @field_validator("name", "url", "is_active")

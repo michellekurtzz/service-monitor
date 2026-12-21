@@ -18,6 +18,7 @@ from httpx2 import (
     InvalidURL,
     Timeout,
     TimeoutException,
+    URL,
 )
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -52,6 +53,7 @@ class _CheckOutcome:
 
 
 SessionFactory = Callable[[], Session]
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 logger = logging.getLogger(__name__)
 
 
@@ -82,28 +84,26 @@ def run_monitoring_sweep(
     persisted_count = 0
     persistence_failures = 0
 
-    if active_services:
-        with _monitoring_client(timeout, transport) as client:
-            for service_id, url in active_services:
-                outcome = _check_url(client, service_id, url, timeout)
-                if outcome.is_available:
-                    available_count += 1
-                else:
-                    unavailable_count += 1
+    for service_id, url in active_services:
+        outcome = _check_url(service_id, url, timeout, transport)
+        if outcome.is_available:
+            available_count += 1
+        else:
+            unavailable_count += 1
 
-                try:
-                    _persist_check(session_factory, _service_check(service_id, outcome))
-                # Isolate persistence failures so later services are still checked.
-                except Exception as error:  # pylint: disable=broad-exception-caught
-                    persistence_failures += 1
-                    logger.error(
-                        "Failed to persist monitoring result: service_id=%s "
-                        "exception_type=%s",
-                        service_id,
-                        type(error).__name__,
-                    )
-                else:
-                    persisted_count += 1
+        try:
+            _persist_check(session_factory, _service_check(service_id, outcome))
+        # Isolate persistence failures so later services are still checked.
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            persistence_failures += 1
+            logger.error(
+                "Failed to persist monitoring result: service_id=%s "
+                "exception_type=%s",
+                service_id,
+                type(error).__name__,
+            )
+        else:
+            persisted_count += 1
 
     result = MonitoringSweepResult(
         attempted=len(active_services),
@@ -112,7 +112,6 @@ def run_monitoring_sweep(
         unavailable=unavailable_count,
         persistence_failures=persistence_failures,
     )
-    duration_ms = _elapsed_milliseconds(sweep_started_at)
     logger.info(
         "Monitoring sweep completed: attempted=%d successful=%d failed=%d "
         "persisted=%d persistence_failures=%d duration_ms=%d",
@@ -121,7 +120,7 @@ def run_monitoring_sweep(
         result.unavailable,
         result.persisted,
         result.persistence_failures,
-        duration_ms,
+        _elapsed_milliseconds(sweep_started_at),
     )
     return result
 
@@ -138,8 +137,7 @@ def run_single_service_check(
 
     timeout = _validated_timeout(timeout_seconds)
     factory = SessionLocal if session_factory is None else session_factory
-    with _monitoring_client(timeout, transport) as client:
-        outcome = _check_url(client, service_id, url, timeout)
+    outcome = _check_url(service_id, url, timeout, transport)
 
     return _persist_check(
         factory,
@@ -155,6 +153,7 @@ def _monitoring_client(timeout_seconds: float, transport: BaseTransport | None) 
         transport=transport,
         timeout=Timeout(timeout_seconds),
         follow_redirects=False,
+        verify=True,
     )
 
 
@@ -189,7 +188,7 @@ def _get_active_services(session_factory: SessionFactory) -> list[tuple[int, str
             .where(Service.is_active.is_(True))
             .order_by(Service.id)
         )
-        # Project Row objects into detached value tuples for use after session close.
+        # Copy the selected scalar values into tuples for use after the session closes.
         # pylint: disable-next=unnecessary-comprehension
         return [
             (service_id, url)
@@ -203,14 +202,15 @@ def _get_active_services(session_factory: SessionFactory) -> list[tuple[int, str
 
 
 def _check_url(
-    client: Client,
     service_id: int,
     url: str,
     timeout_seconds: float,
+    transport: BaseTransport | None,
 ) -> _CheckOutcome:
-    """Send one GET request and convert its response or failure into a check outcome."""
+    """Pin one validated destination and convert its response into a check outcome."""
 
-    if not _is_public_destination(url):
+    addresses = _validated_destination_addresses(url)
+    if addresses is None:
         logger.warning(
             "Monitoring destination rejected: service_id=%s reason=not_public",
             service_id,
@@ -219,21 +219,20 @@ def _check_url(
 
     started_at = monotonic()
     try:
-        with client.stream(
-            "GET",
+        status_code = _send_pinned_request(
             url,
-            timeout=timeout_seconds,
-            follow_redirects=False,
-        ) as response:
-            status_code = response.status_code
+            addresses[0],
+            timeout_seconds,
+            transport,
+        )
     except TimeoutException:
-        return _request_failure(started_at, "Request timed out")
+        error_message = "Request timed out"
     except ConnectError:
-        return _request_failure(started_at, "Connection failed")
+        error_message = "Connection failed"
     except InvalidURL:
-        return _request_failure(started_at, "Invalid service URL")
+        error_message = "Invalid service URL"
     except HTTPError:
-        return _request_failure(started_at, "HTTP request failed")
+        error_message = "HTTP request failed"
     # Normalize unexpected HTTP client or transport errors as persisted check results.
     except Exception as error:  # pylint: disable=broad-exception-caught
         logger.warning(
@@ -241,7 +240,13 @@ def _check_url(
             service_id,
             type(error).__name__,
         )
-        return _request_failure(started_at, "Unexpected request failure")
+        error_message = "Unexpected request failure"
+
+    else:
+        error_message = None
+
+    if error_message is not None:
+        return _request_failure(started_at, error_message)
 
     response_time_ms = _elapsed_milliseconds(started_at)
     is_available = 200 <= status_code <= 399
@@ -254,45 +259,91 @@ def _check_url(
     )
 
 
-def _is_public_destination(url: str) -> bool:
-    """Allow HTTP(S) only when every resolved destination address is global.
+def _send_pinned_request(
+    url: str,
+    validated_ip: IPAddress,
+    timeout_seconds: float,
+    transport: BaseTransport | None,
+) -> int:
+    """Send one pinned request using public HTTPX2 URL and request interfaces."""
 
-    This is an initial SSRF check; the HTTP client's later DNS lookup is not
-    pinned to these results, so DNS rebinding is not fully prevented.
+    original_url = URL(url)
+    try:
+        ipaddress.ip_address(original_url.host)
+    except ValueError:
+        is_ip_literal = False
+    else:
+        is_ip_literal = True
+
+    extensions = (
+        {"sni_hostname": original_url.host}
+        if original_url.scheme == "https" and not is_ip_literal
+        else None
+    )
+    pinned_url = original_url.copy_with(host=str(validated_ip))
+    with _monitoring_client(timeout_seconds, transport) as client:
+        with client.stream(
+            "GET",
+            pinned_url,
+            headers={"Host": original_url.netloc.decode("ascii")},
+            extensions=extensions,
+            timeout=timeout_seconds,
+            follow_redirects=False,
+        ) as response:
+            return response.status_code
+
+
+def _validated_destination_addresses(url: str) -> tuple[IPAddress, ...] | None:
+    """Return every permitted HTTP(S) destination address, or ``None``.
+
+    Hostname resolution is synchronous and has no independent hard deadline.
+    The HTTP request timeout applies after resolution and does not bound DNS time.
     """
 
     try:
         parsed_url = urlsplit(url)
         if parsed_url.scheme.lower() not in {"http", "https"}:
-            return False
+            return None
         if parsed_url.username is not None or parsed_url.password is not None:
-            return False
+            return None
         hostname = parsed_url.hostname
-        if not hostname:
-            return False
+        if not hostname or "%" in hostname:
+            return None
 
         try:
-            addresses = [ipaddress.ip_address(hostname)]
+            addresses = (ipaddress.ip_address(hostname),)
         except ValueError:
             records = socket.getaddrinfo(
                 hostname,
                 parsed_url.port,
                 type=socket.SOCK_STREAM,
             )
-            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+            addresses = tuple(
+                ipaddress.ip_address(record[4][0])
+                for record in records
+            )
 
-        return bool(addresses) and all(
-            address.is_global
-            and not address.is_loopback
-            and not address.is_private
-            and not address.is_link_local
-            and not address.is_unspecified
-            and not address.is_multicast
-            and not address.is_reserved
-            for address in addresses
-        )
+        if not addresses or not all(_is_public_ip_address(address) for address in addresses):
+            return None
+        return addresses
     except (OSError, TypeError, ValueError, IndexError):
+        return None
+
+
+def _is_public_ip_address(address: IPAddress) -> bool:
+    """Reject scoped and non-global addresses from all destination families."""
+
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
         return False
+    return (
+        address.is_global
+        and not address.is_loopback
+        and not address.is_private
+        and not address.is_link_local
+        and not address.is_unspecified
+        and not address.is_multicast
+        and not address.is_reserved
+    )
 
 
 def _request_failure(started_at: float, message: str) -> _CheckOutcome:

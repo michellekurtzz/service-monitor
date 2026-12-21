@@ -5,7 +5,8 @@ alembic
 psycopg[binary]
 pydantic-settings
 pytest
-httpx2
+httpx2==2.18.1
+httpcore2==2.18.1
 APScheduler>=3.11.3,<4
 pwdlib[argon2]>=0.4.2,<0.5
 PyJWT>=2.15.1,<3

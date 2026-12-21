@@ -754,7 +754,7 @@ def test_inactive_services_are_not_requested_or_checked(
 
     [check] = read_checks(session_factory)
     assert result.attempted == 1
-    assert requested_urls == ["https://example.test/"]
+    assert requested_urls == ["https://8.8.8.8/"]
     assert check.service_id == active_id
 
 
@@ -885,13 +885,14 @@ def test_legacy_url_credentials_are_rejected_without_request_or_leaking_values(
         "ff02::1",
         "240.0.0.1",
         "192.0.2.1",
+        "fe80::1%25eth0",
     ],
 )
 def test_non_global_ip_addresses_are_rejected(address: str) -> None:
     url_host = f"[{address}]" if ":" in address else address
-    assert not monitoring_service._is_public_destination(  # pylint: disable=protected-access
+    assert monitoring_service._validated_destination_addresses(  # pylint: disable=protected-access
         f"http://{url_host}/"
-    )
+    ) is None
 
 
 @pytest.mark.parametrize(
@@ -903,9 +904,14 @@ def test_non_global_ip_addresses_are_rejected(address: str) -> None:
         "https://public.example.test/health",
     ],
 )
-def test_public_ip_and_http_urls_are_allowed(url: str) -> None:
+def test_public_ip_and_http_urls_return_validated_addresses(url: str) -> None:
     # The test targets the SSRF validation boundary directly.
-    assert monitoring_service._is_public_destination(url)  # pylint: disable=protected-access
+    addresses = monitoring_service._validated_destination_addresses(  # pylint: disable=protected-access
+        url
+    )
+    assert addresses is not None
+    assert len(addresses) == 1
+    assert addresses[0].is_global
 
 
 def test_hostname_is_rejected_if_dns_returns_any_non_global_address(
@@ -924,9 +930,9 @@ def test_hostname_is_rejected_if_dns_returns_any_non_global_address(
 
     monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_mixed_addresses)
 
-    assert not monitoring_service._is_public_destination(  # pylint: disable=protected-access
+    assert monitoring_service._validated_destination_addresses(  # pylint: disable=protected-access
         "https://mixed.example.test/"
-    )
+    ) is None
 
 
 def test_sweep_rejects_hostname_with_mixed_public_and_private_dns_results(
@@ -987,9 +993,9 @@ def test_hostname_is_rejected_when_dns_fails_or_returns_no_addresses(
 
     monkeypatch.setattr(monitoring_service.socket, "getaddrinfo", resolve_no_addresses)
 
-    assert not monitoring_service._is_public_destination(  # pylint: disable=protected-access
+    assert monitoring_service._validated_destination_addresses(  # pylint: disable=protected-access
         "https://empty.example.test/"
-    )
+    ) is None
 
 
 def test_redirect_is_not_followed_and_3xx_is_available(
@@ -1012,7 +1018,7 @@ def test_redirect_is_not_followed_and_3xx_is_available(
     )
 
     [check] = read_checks(session_factory)
-    assert requested_urls == ["https://example.test/"]
+    assert requested_urls == ["https://8.8.8.8/"]
     assert result.available == 1
     assert check.status_code == 302
     assert check.is_available is True
