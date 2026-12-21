@@ -95,7 +95,7 @@ The repository contains this linear migration chain:
 
 1. `85ffdd88661e` (`create_initial_tables`) creates `users`, `services`, `service_checks`, and `incidents`, including their initial constraints and indexes.
 2. `6a1f4cc09e27` (`add_service_is_active`) adds the non-null `services.is_active` column with a `TRUE` default.
-3. `a32f9c7d1e84` (`add_unique_open_incident_per_service`) adds the partial unique index that allows at most one open incident per service. This is the current repository head.
+3. `a32f9c7d1e84` (`add_unique_open_incident_per_service`) adds the partial unique index that allows at most one open incident per service. This is the current repository head. The revision checks for duplicate open incidents first and aborts with an error if it finds any; it does not delete or rewrite incident rows.
 
 Apply all repository migrations from the project root with:
 
@@ -118,3 +118,12 @@ To inspect which revision a particular configured database has applied:
 No ownership migration or data transfer is performed by the authentication integration. Existing service rows remain associated with their current `services.user_id`; access follows the corresponding persisted user account. Incident history optionally filters by `status` (`open` or `resolved`), defaults to 50 records, accepts page sizes from 1 to 100, and supports a nonnegative offset. Invalid filter or pagination values return `422`. Results are ordered by `opened_at DESC, id DESC`, with no total-count query. Manual checks run immediately and return `201` when the result is persisted. A destination HTTP error, timeout, connection failure, or rejected SSRF destination is recorded as an unavailable check; it does not by itself cause an API error. A failure to persist the result is an internal API error.
 
 The FastAPI application starts a process-local scheduler during lifespan startup. At the configured interval, the monitoring engine selects all rows where `services.is_active` is true, regardless of owner, checks them, and attempts to persist a `service_checks` row for each result. The scheduler does not use HTTP authentication. `MONITORING_INTERVAL_SECONDS` defaults to 60 seconds. The database has no separate scheduler or job table; schedule state exists only in the running application process.
+
+
+### Check and incident transaction behavior
+
+For each persisted check, the service layer locks the service row, inserts the check, applies the matching incident transition, and commits those changes in one SQLAlchemy transaction. On a persistence error the transaction is rolled back. Scheduled sweeps isolate persistence errors per service so later checks can continue. The lock serializes check-driven incident transitions on PostgreSQL; the partial unique index `uq_incidents_one_open_per_service` is a database backstop against multiple open incidents.
+
+### Destination validation and connection pinning
+
+Before a monitoring request, the service resolves a hostname synchronously and rejects it if resolution fails, returns no addresses, or any returned address is not globally routable. It then places one validated numeric address in the HTTPX2 request URL. The original URL authority is sent in the `Host` header; for an HTTPS hostname URL, the original hostname is supplied as the `sni_hostname` request extension. TLS verification remains enabled, redirects are disabled, and each check creates and closes its own HTTP client. A numeric request URL avoids a hostname-based fallback at the HTTP request layer. DNS resolution still has no independent hard deadline and is outside the configured HTTP request timeout. Request construction is covered with MockTransport tests; those tests do not verify a real TCP connection. HTTPX2 uses its default `trust_env=True` setting in the monitoring client, so configured proxy environment variables may route the socket through a proxy; the security tests do not cover that path.
