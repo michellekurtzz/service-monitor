@@ -12,6 +12,9 @@ env/
 # Pytest
 .pytest_cache/
 
+# Local debug output
+debug.log
+
 # Environment files and secrets
 .env
 .env.*
